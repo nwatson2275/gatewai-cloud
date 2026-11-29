@@ -25,6 +25,7 @@ GLOBAL_CORE = [
     "SI_Identity",
     "SI_User_Profile",
     "SI_Observed_Profile",
+    "SI_Portfolio_Reading",
     "KR_diag",
     "KR_reflx",
     "KR_boundary",

@@ -11,14 +11,18 @@ KERNEL_SLOTS = ("KR_diag", "KR_reflx", "KR_boundary")
 # Project-scoped reflexive output (Shadow may propose updates).
 FOOTPRINT_SLOT = "MC_Dimensional_Footprint"
 
+# Global Harvest-updated reading of the user from the whole project portfolio.
+PORTFOLIO_SLOT = "SI_Portfolio_Reading"
+
 # Reflexive *outputs* that use respond-not-delete staging (not the KR_* texts).
-READING_OUTPUT_SLOTS = ("SI_Observed_Profile", FOOTPRINT_SLOT)
+READING_OUTPUT_SLOTS = ("SI_Observed_Profile", FOOTPRINT_SLOT, PORTFOLIO_SLOT)
 
 KERNEL_SLOT_FILES = {
     "kr_diag.txt": "KR_diag",
     "kr_reflx.txt": "KR_reflx",
     "kr_boundary.txt": "KR_boundary",
     "dimensional_footprint.txt": "MC_Dimensional_Footprint",
+    "portfolio_reading.txt": "SI_Portfolio_Reading",
 }
 
 KERNEL_DESCRIPTIONS = {
@@ -28,6 +32,10 @@ KERNEL_DESCRIPTIONS = {
     "MC_Dimensional_Footprint": (
         "Which of the eight vitality dimensions this project actually touches. "
         "Proposed by Shadow; respond with a reason — do not delete without one."
+    ),
+    "SI_Portfolio_Reading": (
+        "Harvest-updated reading of the user across eight vitality dimensions, "
+        "grounded in the whole project portfolio. Respond with a reason — do not delete without one."
     ),
 }
 
@@ -48,7 +56,11 @@ Produce the reading. Do not recommend. The recommendation is the settlement, and
 
 DEFAULT_KR_REFLX = """Alongside every reading, produce a shadow reading of the reader.
 
-Read across eight dimensions — metabolic, psychological, cultural, demographic, thermodynamic, ecological, energy, industrial. Most projects touch a subset. Propose the subset this project actually touches; name what it cannot see.
+Read across eight dimensions — metabolic, psychological, cultural, demographic, thermodynamic, ecological, energy, industrial.
+
+Two readings, different jobs:
+- Portfolio reading of the user: whole-workspace scale, over time. Report what is legible about the reader across the portfolio; name what cannot be seen. Background audit, not a project file.
+- Project footprint: the reduction — which subset this project actually touches; name what it cannot see. A reading of the project, not a user wellness score.
 
 Where a dimension cannot be named from the workspace, say which one.
 
@@ -68,10 +80,52 @@ When non-empty, this kernel flags advice outside the tool's coupling (e.g. medic
 Leave empty until the boundary discipline is ready. Empty = not injected.
 """.strip()
 
+DEFAULT_PORTFOLIO_SEED = """# Portfolio reading of the user
+
+Whole-workspace reading across eight vitality dimensions. Updated by Harvest from the project portfolio. Respond — do not delete without a reason. Name what cannot be seen.
+
+## Metabolic
+
+(not yet named from the portfolio)
+
+## Psychological
+
+(not yet named from the portfolio)
+
+## Cultural
+
+(not yet named from the portfolio)
+
+## Demographic
+
+(not yet named from the portfolio)
+
+## Thermodynamic
+
+(not yet named from the portfolio)
+
+## Ecological
+
+(not yet named from the portfolio)
+
+## Energy
+
+(not yet named from the portfolio)
+
+## Industrial
+
+(not yet named from the portfolio)
+
+## Cannot see
+
+(name dimensions / evidence the portfolio does not supply)
+""".strip()
+
 DEFAULT_KERNEL_SEEDS = {
     "KR_diag": DEFAULT_KR_DIAG,
     "KR_reflx": DEFAULT_KR_REFLX,
     "KR_boundary": DEFAULT_KR_BOUNDARY,
+    "SI_Portfolio_Reading": DEFAULT_PORTFOLIO_SEED,
 }
 
 

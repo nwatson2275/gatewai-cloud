@@ -39,6 +39,7 @@ from project_transfer import (
 from vitality_kernels import (
     KERNEL_SLOTS,
     FOOTPRINT_SLOT,
+    PORTFOLIO_SLOT,
     READING_OUTPUT_SLOTS,
     KERNEL_SLOT_FILES,
     KERNEL_DESCRIPTIONS,
@@ -152,7 +153,7 @@ apply_gatewai_seed_si_identity()
 
 
 def apply_gatewai_seed_vitality_kernels():
-    """Seed KR_* global slots once when empty (editable prototype kernels)."""
+    """Seed KR_* and portfolio scaffold once when empty (editable prototype)."""
     marker = os.path.join(BASE_SYSTEM_DIR, ".vitality_kernels_seeded")
     try:
         sys_db = db.get_system_db_path(BASE_SYSTEM_DIR)
@@ -160,7 +161,8 @@ def apply_gatewai_seed_vitality_kernels():
         db.migrate_db(sys_db)
         existing = db.load_all_slots(None, sys_db, None) or {}
         seeded_any = False
-        for slot_name in KERNEL_SLOTS:
+        seed_slots = list(KERNEL_SLOTS) + [PORTFOLIO_SLOT]
+        for slot_name in seed_slots:
             current = ""
             if slot_name in existing:
                 current = (existing[slot_name].get("content") or "").strip()
@@ -1325,6 +1327,7 @@ CORE_SCHEMA = {
     "identity.txt": "SI_Identity",              # <-- SYSTEM BRAIN (Always Active)
     "profile.txt": "SI_User_Profile",          # <-- CONSCIOUS (User Edits this)
     "profile_shadow.txt": "SI_Observed_Profile", # <-- SUBCONSCIOUS (AI Edits this)
+    "portfolio_reading.txt": PORTFOLIO_SLOT,  # <-- PORTFOLIO (Harvest updates this)
     "reference_frontier.txt": "SI_Reference_Frontier", # <--- ADD THIS NEW LINE
     # KR (Vitality kernels — editable prototype shape; Shadow never writes)
     "kr_diag.txt": "KR_diag",
@@ -2352,8 +2355,6 @@ def load_project_state(name):
             full_slots[core_key]["folder"] = ""
             if core_key in KERNEL_DESCRIPTIONS and not (full_slots[core_key].get("description") or "").strip():
                 full_slots[core_key]["description"] = KERNEL_DESCRIPTIONS[core_key]
-            if core_key == FOOTPRINT_SLOT and not (full_slots[core_key].get("description") or "").strip():
-                full_slots[core_key]["description"] = KERNEL_DESCRIPTIONS[FOOTPRINT_SLOT]
 
     # Normalize folder labels on all loaded slots
     for k, meta in full_slots.items():
@@ -4126,6 +4127,49 @@ def clip_for_harvest(text, limit=6000):
     tail = limit - head
     return f"{s[:head]}\n\n[... {omitted} characters omitted ...]\n\n{s[-tail:]}"
 
+def collect_portfolio_context(per_project_limit=900, observed_limit=2500, total_limit=10000):
+    """Bundle whole-vault footprints (+ light status) for Harvest portfolio reading.
+
+    Evidence for a reading of the *user* from the portfolio — not a project file dump.
+    """
+    parts = []
+    observed = (st.session_state.get("SI_Observed_Profile") or "").strip()
+    if observed:
+        parts.append(
+            "--- SI_Observed_Profile (evidence only; do not copy wholesale) ---\n"
+            + clip_for_harvest(observed, observed_limit)
+        )
+
+    project_blocks = []
+    for name in list_project_names(BASE_PROJECT_DIR):
+        proj_db = db.get_project_db_path(BASE_PROJECT_DIR, name)
+        footprint = (db.get_slot_content(proj_db, FOOTPRINT_SLOT) or "").strip()
+        status = (db.get_slot_content(proj_db, "MI_Project_Status") or "").strip()
+        if not footprint and not status:
+            continue
+        block = [f"### Project: {name}"]
+        if status:
+            # One-line-ish status for orientation
+            status_line = " ".join(status.split())
+            if len(status_line) > 220:
+                status_line = status_line[:217] + "..."
+            block.append(f"Status: {status_line}")
+        if footprint:
+            block.append("Footprint:\n" + clip_for_harvest(footprint, per_project_limit))
+        else:
+            block.append("Footprint: (empty)")
+        project_blocks.append("\n".join(block))
+
+    if project_blocks:
+        parts.append(
+            "--- PROJECT PORTFOLIO (dimensional footprints) ---\n"
+            + "\n\n".join(project_blocks)
+        )
+    else:
+        parts.append("--- PROJECT PORTFOLIO ---\n(no project footprints or status found)")
+
+    return clip_for_harvest("\n\n".join(parts), total_limit)
+
 def clip_recent_text(text, limit=12000):
     """Keep the newest text. Shadow updates from the latest turns, not the oldest."""
     s = str(text or "")
@@ -4247,11 +4291,12 @@ def report_harvest_error(title, message, context=None):
 HARVEST_CORE_SLOTS = [
     "MI_Master_Record", "MC_Frontier", "MI_Project_Status",
     "MC_Blindspots", "MC_Assumptions", "SI_Observed_Profile", "MC_Focus",
-    FOOTPRINT_SLOT,
+    FOOTPRINT_SLOT, PORTFOLIO_SLOT,
 ]
 HARVEST_SMALL_SLOTS = [
     "MC_Frontier", "MI_Project_Status", "MC_Blindspots",
     "MC_Assumptions", "SI_Observed_Profile", "MC_Focus", FOOTPRINT_SLOT,
+    PORTFOLIO_SLOT,
 ]
 HARVEST_SLOT_CHARTERS = {
     "MC_Focus": (
@@ -4281,6 +4326,12 @@ HARVEST_SLOT_CHARTERS = {
     FOOTPRINT_SLOT: (
         "Which of the eight vitality dimensions this project actually touches. "
         "Name the subset; name what cannot be seen. NOT a user wellness score."
+    ),
+    PORTFOLIO_SLOT: (
+        "Reading of the USER across eight vitality dimensions, grounded in the whole project portfolio. "
+        "Report what is legible; name what cannot be seen. Preserve still-true prior observations; "
+        "mark stale ones. No scores, no wellness grade, not a project footprint, not a chat recap. "
+        "Ground dimensions in the portfolio bundle first; use the chat segment only as a new signal."
     ),
     "MI_Master_Record": (
         "Durable project facts, decisions, evidence, and resolved conclusions. "
@@ -6691,6 +6742,23 @@ with st.sidebar:
                                             + "\n"
                                             + frontier_instr
                                         )
+                                    elif slot == PORTFOLIO_SLOT:
+                                        reflx = (st.session_state.get("KR_reflx") or "").strip()
+                                        if reflx:
+                                            extra += format_kernel_block("KR_reflx", reflx)
+                                        extra += (
+                                            "PORTFOLIO MATERIAL (ground the user reading here first):\n"
+                                            + collect_portfolio_context()
+                                            + "\n"
+                                        )
+                                        suppressions = st.session_state.get("reading_suppressions") or {}
+                                        notes = suppressions.get(PORTFOLIO_SLOT) or []
+                                        if notes:
+                                            extra += (
+                                                "SUPPRESSION / RESPONSE HISTORY (name patterns if they recur):\n"
+                                                + "\n".join(f"- {n}" for n in notes[-8:])
+                                                + "\n"
+                                            )
                                     ok, kept = harvest_pass(slot, {slot}, isolated_slot_prompt(slot, extra))
                                     if ok:
                                         passes_ok += 1
@@ -7878,6 +7946,10 @@ with st.sidebar:
             help_context += f"--- SI_Identity (Gatewai's Core Identity) ---\n{st.session_state.get('SI_Identity', 'Gatewai is a Cognitive IDE. User as Executive; AI as Proposer.')}\n\n"
             help_context += f"--- SI_User_Profile (Your Profile) ---\n{st.session_state.get('SI_User_Profile', 'No user profile defined.')}\n\n"
             help_context += f"--- SI_Observed_Profile (Your Observed Profile) ---\n{st.session_state.get('SI_Observed_Profile', 'No user observed profile defined.')}\n\n"
+            help_context += (
+                f"--- {PORTFOLIO_SLOT} (Portfolio reading of the user) ---\n"
+                f"{st.session_state.get(PORTFOLIO_SLOT, 'No portfolio reading yet.')}\n\n"
+            )
 
             # System instruction for the help AI
             help_sys_instr = (
@@ -8805,10 +8877,17 @@ if prompt:
                     continue
                 val = st.session_state.get(slot_name, "")
                 if val:
-                    memory_block += f"\n{val}\n\n"
+                    if slot_name == PORTFOLIO_SLOT:
+                        memory_block += f"\n--- Portfolio reading of the user ---\n{val}\n\n"
+                    elif slot_name == FOOTPRINT_SLOT:
+                        memory_block += f"\n--- Project dimensional footprint ---\n{val}\n\n"
+                    else:
+                        memory_block += f"\n{val}\n\n"
                     desc = KERNEL_DESCRIPTIONS.get(slot_name, "System Source of Truth")
                     if slot_name == FOOTPRINT_SLOT:
                         desc = "Project dimensional footprint"
+                    elif slot_name == PORTFOLIO_SLOT:
+                        desc = "Portfolio reading of the user"
                     manifest_rows.append(f"| {slot_name:<20} | CORE    | {desc[:28]} |")
                     context_files.append(slot_name)
 
@@ -8933,7 +9012,7 @@ if prompt:
                         r"^\s*\n*",
                         r"✅ Approve\n",
                         r"❌ Reject\n",
-                        r"## (MI_Master_Record|MI_Project_Status|MC_Frontier|MC_Assumptions|MC_Blindspots|MC_Focus|SI_Observed_Profile)\n+",
+                        r"## (MI_Master_Record|MI_Project_Status|MC_Frontier|MC_Assumptions|MC_Blindspots|MC_Focus|SI_Observed_Profile|SI_Portfolio_Reading)\n+",
                     ]
                     for p in scrub_patterns:
                         clean_text = re.sub(p, "", clean_text, flags=re.DOTALL)
