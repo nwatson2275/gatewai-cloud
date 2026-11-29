@@ -4170,6 +4170,34 @@ def collect_portfolio_context(per_project_limit=900, observed_limit=2500, total_
 
     return clip_for_harvest("\n\n".join(parts), total_limit)
 
+def stamp_portfolio_reading(text, when=None):
+    """Machine-stamp Last Harvest update + append-only Reading log (once per Harvest)."""
+    when = when or datetime.now()
+    stamp = when.strftime("%Y-%m-%d %H:%M:%S")
+    log_line = f"- {stamp} — Harvest update"
+    body = str(text or "").replace("\r\n", "\n").strip()
+    # Drop prior machine header lines (including seed "(never)").
+    body = re.sub(
+        r"(?im)^\*\*Last Harvest update:\*\*.*$(\n)?",
+        "",
+        body,
+    ).strip()
+    log_heading = "## Reading log"
+    log_match = re.search(r"(?im)^## Reading log\s*$", body)
+    if log_match:
+        before = body[: log_match.end()].rstrip()
+        after = body[log_match.end() :].lstrip("\n")
+        # If the latest log line is already this stamp, keep as-is.
+        existing_lines = [ln.strip() for ln in after.splitlines() if ln.strip()]
+        if existing_lines and existing_lines[0] == log_line:
+            rest = after
+        else:
+            rest = (log_line + "\n" + after).rstrip() + "\n" if after.strip() else log_line + "\n"
+        body = f"{before}\n{rest}".rstrip()
+    else:
+        body = (body + f"\n\n{log_heading}\n{log_line}").strip()
+    return f"**Last Harvest update:** {stamp}\n\n{body}\n"
+
 def clip_recent_text(text, limit=12000):
     """Keep the newest text. Shadow updates from the latest turns, not the oldest."""
     s = str(text or "")
@@ -4329,9 +4357,18 @@ HARVEST_SLOT_CHARTERS = {
     ),
     PORTFOLIO_SLOT: (
         "Reading of the USER across eight vitality dimensions, grounded in the whole project portfolio. "
-        "Report what is legible; name what cannot be seen. Preserve still-true prior observations; "
-        "mark stale ones. No scores, no wellness grade, not a project footprint, not a chat recap. "
-        "Ground dimensions in the portfolio bundle first; use the chat segment only as a new signal."
+        "Report what is legible; name what cannot be seen. No scores, no wellness grade, not a project "
+        "footprint, not a chat recap. Ground dimensions in the portfolio bundle first; use the chat "
+        "segment only as a new signal. "
+        "Structure: under each dimension use freshness buckets "
+        "'### Within 1 week' (0–7d), '### 1–4 weeks' (8–28d), '### 1–6 months' (29–180d), "
+        "'### 6 months or older' (>180d) relative to HARVEST_DATE. "
+        "Every observation needs '(as of YYYY-MM-DD)'. Rebucket dated lines whose age band changed. "
+        "New signals from this run go under Within 1 week with today's date. "
+        "Still-true older material keeps its as-of date and moves band if needed; mark contradicted "
+        "material '(stale as of YYYY-MM-DD)' or move under Cannot see if no longer grounded. "
+        "Undated inherited lines go under 6 months or older until dated from evidence. "
+        "Preserve ## Reading log. Do not invent or edit **Last Harvest update:** — the system stamps it."
     ),
     "MI_Master_Record": (
         "Durable project facts, decisions, evidence, and resolved conclusions. "
@@ -6746,7 +6783,15 @@ with st.sidebar:
                                         reflx = (st.session_state.get("KR_reflx") or "").strip()
                                         if reflx:
                                             extra += format_kernel_block("KR_reflx", reflx)
+                                        harvest_date = datetime.now().strftime("%Y-%m-%d")
                                         extra += (
+                                            f"HARVEST_DATE: {harvest_date}\n"
+                                            "FRESHNESS BUCKETS (relative to HARVEST_DATE):\n"
+                                            "- Within 1 week: 0–7 days\n"
+                                            "- 1–4 weeks: 8–28 days\n"
+                                            "- 1–6 months: 29–180 days\n"
+                                            "- 6 months or older: >180 days\n"
+                                            "Rebucket every observation by its (as of YYYY-MM-DD) mark.\n"
                                             "PORTFOLIO MATERIAL (ground the user reading here first):\n"
                                             + collect_portfolio_context()
                                             + "\n"
@@ -6892,6 +6937,11 @@ with st.sidebar:
                         harvest_status.update(
                             label=f"Harvest finished — {len(current_harvest_proposals)} file(s) ready to stage",
                             state="complete",
+                        )
+
+                    if PORTFOLIO_SLOT in current_harvest_proposals:
+                        current_harvest_proposals[PORTFOLIO_SLOT] = stamp_portfolio_reading(
+                            current_harvest_proposals[PORTFOLIO_SLOT]
                         )
 
                     if harvest_stats.get("empty_replies"):

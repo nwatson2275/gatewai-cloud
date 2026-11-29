@@ -80,45 +80,63 @@ When non-empty, this kernel flags advice outside the tool's coupling (e.g. medic
 Leave empty until the boundary discipline is ready. Empty = not injected.
 """.strip()
 
-DEFAULT_PORTFOLIO_SEED = """# Portfolio reading of the user
+_PORTFOLIO_DIM_BUCKETS = """
+### Within 1 week
+(none)
 
-Whole-workspace reading across eight vitality dimensions. Updated by Harvest from the project portfolio. Respond — do not delete without a reason. Name what cannot be seen.
+### 1–4 weeks
+(none)
+
+### 1–6 months
+(none)
+
+### 6 months or older
+(none)
+""".strip()
+
+DEFAULT_PORTFOLIO_SEED = f"""# Portfolio reading of the user
+
+**Last Harvest update:** (never)
+
+Whole-workspace reading across eight vitality dimensions. Updated by Harvest from the project portfolio. Respond — do not delete without a reason. Name what cannot be seen. Every observation needs (as of YYYY-MM-DD) and sits in a freshness bucket.
 
 ## Metabolic
 
-(not yet named from the portfolio)
+{_PORTFOLIO_DIM_BUCKETS}
 
 ## Psychological
 
-(not yet named from the portfolio)
+{_PORTFOLIO_DIM_BUCKETS}
 
 ## Cultural
 
-(not yet named from the portfolio)
+{_PORTFOLIO_DIM_BUCKETS}
 
 ## Demographic
 
-(not yet named from the portfolio)
+{_PORTFOLIO_DIM_BUCKETS}
 
 ## Thermodynamic
 
-(not yet named from the portfolio)
+{_PORTFOLIO_DIM_BUCKETS}
 
 ## Ecological
 
-(not yet named from the portfolio)
+{_PORTFOLIO_DIM_BUCKETS}
 
 ## Energy
 
-(not yet named from the portfolio)
+{_PORTFOLIO_DIM_BUCKETS}
 
 ## Industrial
 
-(not yet named from the portfolio)
+{_PORTFOLIO_DIM_BUCKETS}
 
 ## Cannot see
 
 (name dimensions / evidence the portfolio does not supply)
+
+## Reading log
 """.strip()
 
 DEFAULT_KERNEL_SEEDS = {
