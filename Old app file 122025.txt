@@ -1,0 +1,138 @@
+# NEW: SHADOW DISPATCHER
+def run_shadow_dispatcher(history, current_state, domain_context):
+    try:
+        shadow_model = genai.GenerativeModel('gemini-2.5-flash-lite')
+        
+        # 1. Triage
+        triage_prompt = (
+            "Analyze the last user interaction. Decide which Memory Nodes need updating.\n"
+            f"CONTEXT: {domain_context}\n"
+            "NODES:\n"
+            "- MI_Master_Record: New Facts/Specs?\n"
+            "- MI_Sticky_Notes: New Rules/Corrections?\n"
+            "- MI_Project_Status: Status change?\n"
+            "- MC_Frontier: New Missing Variables/Risks?\n"
+            "- MC_Assumptions: New Logic Gaps?\n"
+            "- MC_Blindspots: Unused Knowledge?\n\n"
+            "Return ONLY a JSON list of keys to update. Example: ['MI_Master_Record', 'MC_Frontier']"
+        )
+        triage_resp = shadow_model.generate_content(triage_prompt)
+        # Robust Regex for JSON extraction
+        match = re.search(r"\[.*\]", triage_resp.text, re.DOTALL)
+        if not match: return {}
+        targets = json.loads(match.group(0))
+        
+        updates = {}
+        # 2. Execution
+        for target in targets:
+            if target == "MI_Master_Record":
+                p = f"Update this Record with NEW FACTS from chat. Keep it dense:\n{current_state.get('MI_Master_Record','')}\nCHAT: {history}"
+            elif target == "MC_Frontier":
+                p = f"Update this list of UNKNOWNS & RISKS based on chat. Remove solved ones:\n{current_state.get('MC_Frontier','')}\nCHAT: {history}"
+            elif target == "MC_Assumptions":
+                p = f"List UNVERIFIED LOGIC GAPS in the current plan:\n{current_state.get('MC_Assumptions','')}\nCHAT: {history}"
+            elif target == "MC_Blindspots":
+                p = f"Identify UNUSED concepts from Domain/Global context relevant here:\n{current_state.get('MC_Blindspots','')}\nCHAT: {history}"
+            elif target == "MI_Project_Status":
+                p = f"Update current Project Narrative Status:\n{current_state.get('MI_Project_Status','')}\nCHAT: {history}"
+            else: continue
+            
+            upd_resp = shadow_model.generate_content(p)
+            updates[target] = upd_resp.text
+            
+        return updates
+    except Exception as e:
+        print(f"Shadow Dispatcher Error: {e}")
+        return {}
+
+# --- 9. LOGIC (PHASE 2) ---
+if prompt := st.chat_input("Enter message..."):
+    st.session_state.messages.append({"role": "user", "content": prompt})
+    st.session_state.req_count += 1
+    
+    history_to_send = st.session_state.messages[-(memory_depth * 2 + 1):-1]
+    injected_data = st.session_state.temp_web_ctx + "\n" + get_asset_content(sel_assets, asset_dir)
+
+    try:
+        genai.configure(api_key=st.secrets.get("GEMINI_API_KEY", default_key))
+        
+        # Build 6-Pillar Context
+        memory_block = ""
+        for key, text in CORE_SCHEMA.items():
+            val = st.session_state.get(CORE_SCHEMA[key], "")
+            if val: memory_block += f"--- {CORE_SCHEMA[key]} ---\n{val}\n\n"
+
+        sys_instr = (
+            f"--- GLOBAL USER KERNEL ---\n{global_profile}\n\n"
+            f"--- DOMAIN LENS ({selected_domain}) ---\n{domain_content}\n\n"
+            f"--- MEMORY CORE ---\n{memory_block}\n"
+            f"--- DATA STREAM ---\n{injected_data}\n\n"
+            "INSTRUCTIONS: If asked for visual artifacts, wrap output in ```html ... ``` tags. "
+            "If you fully consume an asset to update the Record, end with [CONSUMED: filename]."
+        )
+        
+        model = genai.GenerativeModel(model_name=engine, system_instruction=sys_instr)
+        chat = model.start_chat(history=[{"role": m["role"], "parts": [m["content"]]} for m in history_to_send])
+        response = chat.send_message(prompt, generation_config={"temperature": temp_val, "top_p": top_p_val})
+        
+        # Auto-Assimilation
+        consumed = re.findall(r"\[CONSUMED: (.*?)\]", response.text)
+        final_text = response.text
+        if consumed: 
+            st.session_state.auto_deselect_list = [c.strip() for c in consumed]
+            clean_text = re.sub(r"\[CONSUMED: .*?\]", "", response.text).strip()
+            st.session_state.MI_Master_Record += f"\n\n--- ASSIMILATED: {consumed[0]} ---\n{clean_text}"
+            final_text = clean_text + f"\n\n*(✅ {consumed[0]} assimilated into Master Record)*"
+            if "WEB" in [c.strip() for c in consumed]: st.session_state.temp_web_ctx = ""
+
+        with chat_container:
+            with st.chat_message("assistant"):
+                st.markdown(final_text)
+                st.session_state.messages.append({"role": "model", "content": final_text})
+        
+        # Run Shadow Loop
+        current_state_dict = {k: st.session_state.get(k,'') for k in CORE_SCHEMA.values()}
+        recent_history = str(st.session_state.messages[-3:]) 
+        updates = run_shadow_dispatcher(recent_history, current_state_dict, domain_content)
+        
+        if updates:
+            for k, v in updates.items():
+                st.session_state[k] = v
+            st.toast(f"🧠 Updated: {', '.join(updates.keys())}")
+
+        # Save
+        save_state_dict = {k: st.session_state.get(k,'') for k in CORE_SCHEMA.values()}
+        save_state_dict["messages"] = st.session_state.messages
+        save_project_state(save_state_dict, st.session_state.active_project)
+        st.rerun()
+        
+    except Exception as e: st.error(f"Error: {e}")
+
+    # CONSOLIDATE (FIXED: Uses Dict Key)
+    if st.button("✨ Consolidate History"):
+        try:
+            genai.configure(api_key=st.secrets.get("GEMINI_API_KEY", default_key))
+            sum_model = genai.GenerativeModel('gemini-2.5-flash-lite')
+            hist_text = "\n".join([f"{m['role']}: {m['content']}" for m in st.session_state.messages])
+            
+            # --- PATH FIX START ---
+            paths = get_project_paths(st.session_state.active_project)
+            asset_dir = paths["assets"]
+            # --- PATH FIX END ---
+            
+            options = os.listdir(asset_dir)
+            last_sel = st.session_state.get('last_sel_assets', [])
+            default_sel = [o for o in options if o in last_sel and o not in st.session_state.auto_deselect_list]
+            asset_text = get_asset_content(default_sel, asset_dir)
+            
+            p = f"Update Master Record:\nEXISTING: {st.session_state.get('MI_Master_Record','')}\nCHAT: {hist_text}\nDOCS: {asset_text}"
+            resp = sum_model.generate_content(p)
+            st.session_state.MI_Master_Record = resp.text
+            
+            # Save All
+            save_state_dict = {k: st.session_state.get(k,'') for k in CORE_SCHEMA.values()}
+            save_state_dict["messages"] = st.session_state.messages
+            save_project_state(save_state_dict, st.session_state.active_project)
+            st.success("Consolidated!")
+            st.rerun()
+        except Exception as e: st.error(f"Error: {e}")

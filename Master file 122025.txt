@@ -1,0 +1,36 @@
+# GEMINI MEMORY VAULT - PHASE 2 (COMPLETED)
+# Status: Stable | Date: December 20, 2025
+
+## 1. CORE ARCHITECTURE ("The Bicameral Mind")
+- **Foreground Engine:** User-facing chat (Streamlit) optimized for speed and token efficiency.
+- **Background Engine (Shadow Loop):** Autonomous "Secretary" (Gemini 2.5 Flash-Lite) that runs after every turn to analyze, triage, and update memory files without user input.
+- **File System:** Expanded from 4 to 8 distinct paths per project, separating System prompts, User history, and Memory artifacts.
+
+## 2. MEMORY SCHEMA (The "Split")
+- **Modular Intelligence (MI) - "The Knowns"**
+  - [MI_Master_Record]: Hard facts, specs, and decisions. (Updates via Manual Consolidation or Shadow Loop).
+  - [MI_Sticky_Notes]: Formatting rules and user preferences.
+  - [MI_Project_Status]: Current narrative and next steps (Narrative focus).
+- **Metacognition (MC) - "The Unknowns"**
+  - [MC_Frontier]: Missing variables, risks, and questions the AI has asked.
+  - [MC_Assumptions]: Logic gaps and unverified claims.
+  - [MC_Blindspots]: Concepts from the Domain/Global profile that are being ignored.
+
+## 3. FEATURES & TOOLS
+- **The HUD (Heads-Up Display):**
+  - Right-hand preview window pinned open.
+  - visualizes "Facts" (Blue Box) vs "Risks" (Yellow Box) in real-time.
+  - Displays live HTML artifacts (charts/slides) and active Web Scrape data.
+- **Shadow Dispatcher (v2.1):**
+  - **Aggressive Triage:** Tuned to capture "Questions asked" as well as "Facts stated."
+  - **Robust Parsing:** Uses `ast.literal_eval` to prevent crashes from single-quote JSON errors.
+  - **Transparent Logs:** Displays "Shadow Thoughts" in the chat stream for debugging trust.
+- **Manual Consolidation:**
+  - "Save Point" button that performs a destructive rewrite of the Master Record to clean up duplicates.
+- **Memory Depth Slider:**
+  - Controls how much "Conversation History" (Short-term) is sent vs. "Memory Files" (Long-term).
+
+## 4. USER INTERFACE
+- **Restored History:** "Recent Prompts" list in sidebar for quick copy-paste.
+- **Visual Feedback:** Toast notifications ("🧠 Updated: MC_Frontier") when the Shadow Brain acts.
+- **Safety Valves:** "Wipe Chat" and "Purge Context" buttons to fix corruption loops (Error 400).

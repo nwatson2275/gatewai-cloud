@@ -1,0 +1,1373 @@
+import streamlit as st
+import google.generativeai as genai
+import json
+import os
+import portalocker 
+import re
+import requests
+import ast
+import shutil
+import database as db 
+import sqlite3               
+from datetime import datetime 
+from bs4 import BeautifulSoup
+from pypdf import PdfReader
+from fpdf import FPDF
+import streamlit.components.v1 as components
+
+
+
+# --- 1. CORE CONFIGURATION ---
+st.set_page_config(
+    page_title="Gatewai II",
+    page_icon="🤖",
+    layout="wide",  # <--- This is the magic key
+    initial_sidebar_state="expanded"
+)
+
+# The system now prioritizes the OS Environment Variable for maximum security.
+default_key = os.environ.get("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY", "")
+
+if not default_key:
+    st.warning("⚠️ No API Key found in Environment or Secrets. System is in read-only mode.")
+
+# --- 1.1 UI & CSS ---
+st.markdown(
+    """
+    <style>
+        [data-testid="stMetricValue"] { font-size: 1.1rem !important; }
+        [data-testid="stSidebar"] textarea { color: #ffffff !important; background-color: #262730 !important; }
+        [data-testid="stSidebar"] code {
+            white-space: pre-wrap !important; word-break: break-word !important;
+            display: block; width: 100%; background-color: #1e1e1e; padding: 10px; border-radius: 5px;
+            font-size: 0.85rem; color: #e0e0e0;
+        }
+        .section-header { margin-top: 15px; margin-bottom: 5px; font-weight: bold; color: #aaa; border-bottom: 1px solid #444; }
+        [data-testid="column"]:nth-child(2) [data-testid="stVerticalBlock"] {
+            height: 85vh; overflow-y: auto; border-left: 1px solid #333; padding-left: 20px;
+        }
+        div.stButton > button:first-child { width: 100%; border-radius: 5px; }
+        .purge-btn { border: 1px solid #ff4b4b; color: #ff4b4b; }
+    </style>
+    """,
+    unsafe_allow_html=True
+)
+
+# --- 2. FILE SYSTEM ARCHITECTURE (PHASE 2) ---
+BASE_PROJECT_DIR = "Projects"
+BASE_SYSTEM_DIR = "System"
+DOMAINS_DIR = os.path.join(BASE_SYSTEM_DIR, "Domains")
+
+if not os.path.exists(BASE_PROJECT_DIR): os.makedirs(BASE_PROJECT_DIR)
+if not os.path.exists(BASE_SYSTEM_DIR): os.makedirs(BASE_SYSTEM_DIR)
+if not os.path.exists(DOMAINS_DIR): os.makedirs(DOMAINS_DIR)
+
+# Initialize Global Profile
+global_profile_path = os.path.join(BASE_SYSTEM_DIR, "global_profile.txt")
+if not os.path.exists(global_profile_path):
+    with open(global_profile_path, "w") as f:
+        f.write("User: PhD in Operations Management. Location: Norton, MA. Interests: Strategic efficiency. Preference: Direct, high-logic responses.")
+
+# Initialize Domains
+default_domains = {
+    "Agile Strategy": "Insightful Thought Partner. Blend high-level operations logic with creative problem-solving.",
+    "PhD Operations": "Rigid, logical, precise. Focus on constraints, bottlenecks, and ROI.",
+    "Creative Story": "Whimsical Author. Focus on sensory details and character growth.",
+    "Technical Writing": "Precise Editor. Stick to provided assets strictly."
+}
+for name, prompt in default_domains.items():
+    p_path = os.path.join(DOMAINS_DIR, f"{name}.txt")
+    if not os.path.exists(p_path):
+        with open(p_path, "w") as f: f.write(prompt)
+
+# --- 2.1 CORE SCHEMA DEFINITION (THE 6 PILLARS) ---
+CORE_SCHEMA = {
+    # MI (Modular Intelligence)
+    "summary.txt": "MI_Master_Record", 
+    "notes.txt": "MI_Sticky_Notes",
+    "status.txt": "MI_Project_Status", 
+    # MC (Metacognition)
+    "frontier.txt": "MC_Frontier",     
+    "assumptions.txt": "MC_Assumptions", 
+    "blindspots.txt": "MC_Blindspots"  
+}
+
+# --- 3. HELPER FUNCTIONS (UTF-8 ENFORCED) ---
+def get_project_paths(name):
+    proj_dir = os.path.join(BASE_PROJECT_DIR, name)
+    asset_dir = os.path.join(proj_dir, "Assets")
+    if not os.path.exists(asset_dir): os.makedirs(asset_dir)
+    
+    # Generate paths for all 6 core files + history/assets
+    paths = {k: os.path.join(proj_dir, k) for k in CORE_SCHEMA.keys()}
+    paths["history"] = os.path.join(proj_dir, "history.json")
+    paths["assets"] = asset_dir
+    return paths
+
+def load_project_state(name):
+    proj_dir = os.path.join(BASE_PROJECT_DIR, name)
+    proj_db = db.get_project_db_path(BASE_PROJECT_DIR, name)
+    sys_db = db.get_system_db_path(BASE_SYSTEM_DIR)
+    
+    # 1. Initialize BOTH databases
+    if not os.path.exists(proj_dir): os.makedirs(proj_dir)
+    db.init_db(proj_db) # Init Project DB
+    db.init_db(sys_db)  # Init System DB
+    
+    # 2. Run Migration (Legacy txt -> Project DB)
+    db.migrate_flat_files(proj_dir, proj_db)
+    
+    state = {}
+    
+    # 3. Load Chat History
+    hist_path = os.path.join(proj_dir, "history.json")
+    if os.path.exists(hist_path):
+        with open(hist_path, "r", encoding="utf-8") as f:
+            state["messages"] = json.load(f)
+    else:
+        state["messages"] = []
+    
+    # 4. Load ALL Slots (Merged System + Project)
+    # We grab the active lens from session_state if available, else None
+    active_lens = st.session_state.get('selected_lens_name', None)
+    
+    # We store the FULL metadata in state so the UI knows the scope/provenance
+    full_slots = db.load_all_slots(proj_db, sys_db, active_lens)
+    
+    state["loaded_slots_metadata"] = full_slots # Save metadata for UI
+    for k, v in full_slots.items():
+        state[k] = v['content'] # Save content for AI Context
+        
+    return state
+
+def save_project_state(state, name, silent=False):
+    proj_dir = os.path.join(BASE_PROJECT_DIR, name)
+    proj_db = db.get_project_db_path(BASE_PROJECT_DIR, name)
+    sys_db = db.get_system_db_path(BASE_SYSTEM_DIR)
+    hist_path = os.path.join(proj_dir, "history.json")
+    
+    try:
+        # 1. Save Chat History
+        with open(hist_path, "w", encoding="utf-8") as f:
+            json.dump([{"role": m["role"], "content": m["content"]} for m in state["messages"]], f, indent=4)
+        
+        # 2. FORCE SAVE CORE SCHEMA (The Fix)
+        # We assume these are always "Project" scope and "Core" type
+        for file_key, slot_key in CORE_SCHEMA.items():
+            if slot_key in state:
+                db.save_slot(
+                    proj_db, sys_db, 
+                    slot_key, 
+                    state[slot_key], 
+                    slot_type="core", 
+                    description="Core System File", 
+                    scope="project"
+                )
+
+        # 3. SAVE USER SLOTS (From Metadata)
+        if "loaded_slots_metadata" in state:
+            for key, meta in state["loaded_slots_metadata"].items():
+                # Skip core slots here since we handled them above
+                if meta['slot_type'] == 'core': continue
+                
+                if key in state:
+                    db.save_slot(
+                        proj_db, 
+                        sys_db, 
+                        key, 
+                        state[key], 
+                        slot_type=meta['slot_type'],
+                        description=meta.get('description', ''),
+                        scope=meta.get('scope', 'project'),
+                        owner_id=meta.get('owner_id', 'system')
+                    )
+                
+    except Exception as e:
+        if not silent:
+            st.error(f"Save Error: {e}")
+
+def load_global_profile(): 
+    if os.path.exists(global_profile_path):
+        with open(global_profile_path, "r", encoding="utf-8") as f:
+            return f.read()
+    return ""
+
+def save_global_profile(text): 
+    with open(global_profile_path, "w", encoding="utf-8") as f: 
+        f.write(text)
+
+def load_domain_content(domain_name):
+    p = os.path.join(DOMAINS_DIR, f"{domain_name}.txt")
+    if os.path.exists(p):
+        with open(p, "r", encoding="utf-8") as f:
+            return f.read()
+    return ""
+
+def export_to_pdf(text, title):
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("helvetica", 'B', 16)
+    pdf.cell(0, 10, text=title, align='C', new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(10)
+    pdf.set_font("helvetica", size=11)
+    safe_text = text.encode('latin-1', 'replace').decode('latin-1')
+    pdf.multi_cell(0, 10, text=safe_text)
+    return bytes(pdf.output())
+
+def extract_html(text):
+    if not isinstance(text, str): return None
+    html_match = re.search(r"```html\n(.*?)\n```", text, re.DOTALL)
+    if not html_match: html_match = re.search(r"(<html.*?>.*?</html>)", text, re.DOTALL)
+    return html_match.group(1) if html_match else None
+
+def estimate_tokens(text): return len(text) // 4
+
+def scrape_url(url):
+    headers = {'User-Agent': 'Mozilla/5.0'}
+    try:
+        response = requests.get(url, headers=headers, timeout=10); response.raise_for_status()
+        soup = BeautifulSoup(response.text, 'html.parser')
+        for script in soup(["script", "style"]): script.decompose()
+        return f"\n[SOURCE URL: {url}]\n" + soup.get_text(separator=' ', strip=True)[:10000]
+    except Exception as e: return f"[SCRAPE ERROR: {e}]"
+
+def get_asset_content(selected_assets, asset_dir):
+    content = ""
+    for a in selected_assets:
+        p = os.path.join(asset_dir, a)
+        if a.endswith('.pdf'):
+            try:
+                reader = PdfReader(p)
+                text = "\n".join([page.extract_text() for page in reader.pages if page.extract_text()])
+                content += f"\n--- PDF: {a} ---\n{text}\n"
+            except: content += f"\n[Error reading {a}]\n"
+        else:
+            # FORCE UTF-8 READ
+            try: 
+                with open(p, 'r', encoding="utf-8", errors='ignore') as f:
+                    content += f"\n--- FILE: {a} ---\n{f.read()}\n"
+            except: content += f"\n[Error reading {a}]\n"
+    return content
+
+def chunk_text(text, chunk_size=15000):
+    # This prevents splitting a multi-byte character (like an emoji)
+    # by encoding to bytes and then decoding back with 'ignore'
+    encoded = text.encode('utf-8')
+    chunks = [encoded[i:i + chunk_size].decode('utf-8', errors='ignore') 
+              for i in range(0, len(encoded), chunk_size)]
+    return chunks
+
+def safe_process_large_asset(data):
+    chunks = chunk_text(data)
+    results = []
+    
+    progress_bar = st.progress(0, text="Processing Large Asset...")
+    
+    for i, chunk in enumerate(chunks):
+        # Update progress
+        percent = (i + 1) / len(chunks)
+        progress_bar.progress(percent, text=f"Processing Chunk {i+1} of {len(chunks)}...")
+        
+        # [Placeholder for AI Processing Call]
+        # result = model.generate_content(chunk)
+        # results.append(result.text)
+        
+        # CHECKPOINT: Save progress to a temp file in case of timeout
+        with open("temp_checkpoint.txt", "a", encoding="utf-8") as f:
+            f.write(f"\n--- Chunk {i+1} ---\n")
+            # f.write(result.text)
+            
+    return results
+#import ast 
+
+# --- DEBUGGING SHADOW DISPATCHER (TIME-CERTAINTY MATRIX) ---
+# --- SECTION 9: THE SCOPE-AWARE SHADOW DISPATCHER (SILENT MODE) ---
+def run_shadow_dispatcher(history_list, current_state, domain_context, engine_name="gemini-2.5-flash-lite"):
+    logs = []
+    logs.append(f"🕵️ Shadow: Started using {engine_name}")
+    
+    def safe_read(response):
+        try: return response.text
+        except: return ""
+
+    # 1. FETCH DYNAMIC INVENTORY
+    available_slots = list(current_state.keys())
+    valid_targets = [k for k in available_slots if k not in ["messages", "loaded_slots_metadata"]]
+    
+    clean_history = ""
+    if isinstance(history_list, list):
+        for msg in history_list:
+            if "**🕵️ SHADOW LOGS**" not in msg['content']:
+                clean_history += f"[{msg['role'].upper()}]: {msg['content']}\n\n"
+    else: clean_history = str(history_list)
+
+    try:
+        shadow_model = genai.GenerativeModel(engine_name)
+        
+        # 3. Triage (STRICT JSON)
+        triage_prompt = (
+            "You are the Data Router. Map the interaction to the correct Memory Slot.\n\n"
+            f"--- AVAILABLE TARGETS (SLOTS) ---\n{json.dumps(valid_targets, indent=2)}\n\n"
+            f"--- INTERACTION ---\n{clean_history}\n"
+            "-----------------------\n"
+            "ROUTING LOGIC:\n"
+            "1. HARD FACTS/SPECS -> [MI_Master_Record]\n"
+            "2. STRATEGY/CONTEXT -> [MI_Project_Status]\n"
+            "3. RISKS/HURDLES -> [MC_Frontier]\n"
+            "4. USER DRAFTS -> [Slot_Name]\n\n"
+            "CRITICAL CONSTRAINTS:\n"
+            "- DELETION: If user says 'delete X', return ['X'].\n"
+            "- REFUSAL: If AI refused, return [].\n"
+            "- FORMAT: OUTPUT ONLY A JSON LIST. NO EXPLANATION.\n"
+            "DECISION (Example: [\"MI_Master_Record\"]):"
+        )
+        
+        triage_resp = shadow_model.generate_content(triage_prompt)
+        triage_text = safe_read(triage_resp).strip()
+        if "```" in triage_text: 
+            triage_text = triage_text.split("```")[1]
+            if triage_text.startswith("json"): triage_text = triage_text[4:]
+        
+        logs.append(f"🧠 Shadow Thought: {triage_text}")
+        
+        match = re.search(r"\[.*\]", triage_text, re.DOTALL)
+        if not match: return {}, "\n".join(logs)
+            
+        try: targets = json.loads(match.group(0)) 
+        except: return {}, "\n".join(logs)
+        
+        updates = {}
+        for target in targets:
+            logs.append(f"✏️ Updating {target}...")
+            current_content = current_state.get(target, '')
+            
+            # --- THE SILENT INSTRUCTION BLOCK ---
+            if target in ["MI_Master_Record", "MC_Frontier", "MI_Project_Status"]:
+                instr = "APPEND/UPDATE facts. Use concise Markdown."
+            else:
+                instr = (
+                    f"EDIT THE DRAFT '{target}'.\n"
+                    "INSTRUCTIONS:\n"
+                    "1. Your output is the RAW FILE CONTENT. Do not speak to the user.\n"
+                    "2. If the user says 'Clear' or 'Delete', output empty string.\n"
+                    "3. If the user provides text (e.g. 'put cat in slot'), output: cat\n"
+                    "4. Do NOT say 'Here is the text'. Do NOT say 'Updated'.\n"
+                    "5. Do NOT wrap the output in quotes unless the user asked for quotes.\n"
+                )
+
+            p = (
+                f"--- JOB: UPDATE {target} ---\n"
+                f"INSTRUCTIONS: {instr}\n\n"
+                f"INTERACTION:\n{clean_history}\n\n"
+                f"CURRENT CONTENT ({target}):\n{current_content}\n"
+                "-----------------------\n"
+                "OUTPUT (RAW TEXT ONLY):"
+            )
+            
+            upd_resp = shadow_model.generate_content(p)
+            cleaned_text = safe_read(upd_resp).strip()
+            
+            # Sanitization: Strip accidental outer quotes if AI added them
+            # (Only if they match start/end, e.g. "cat" -> cat)
+            if len(cleaned_text) > 2 and cleaned_text.startswith('"') and cleaned_text.endswith('"'):
+                cleaned_text = cleaned_text[1:-1]
+            
+            if "OUTPUT:" in cleaned_text: cleaned_text = cleaned_text.split("OUTPUT:")[-1].strip()
+            
+            updates[target] = cleaned_text
+            
+        return updates, "\n".join(logs)
+    except Exception as e:
+        return {}, f"💀 Crash: {e}"
+
+
+# --- 4. SESSION INITIALIZATION ---
+if "active_project" not in st.session_state: st.session_state.active_project = "General"
+if "req_count" not in st.session_state: st.session_state.req_count = 0
+
+# Track usage by Role
+if "role_stats" not in st.session_state: 
+    st.session_state.role_stats = {"chat": 0, "ingest": 0, "shadow": 0}
+
+if "show_preview" not in st.session_state: st.session_state.show_preview = False
+if "temp_web_ctx" not in st.session_state: st.session_state.temp_web_ctx = ""
+if "auto_deselect_list" not in st.session_state: st.session_state.auto_deselect_list = []
+
+# --- SMART LOADER (The Fix) ---
+# We track which project is currently loaded in RAM
+if "loaded_project" not in st.session_state: st.session_state.loaded_project = None
+
+# Only load from disk if we switched projects or just started
+if st.session_state.loaded_project != st.session_state.active_project:
+    state = load_project_state(st.session_state.active_project)
+    for k, v in state.items(): 
+        st.session_state[k] = v
+    st.session_state.loaded_project = st.session_state.active_project
+    # Force a rerun to ensure UI reflects the new data immediately
+    st.rerun()
+
+global_profile = load_global_profile()
+
+# --- 5. TOP COMMAND BAR (PROJECT MANAGER) ---
+st.caption(f"📍 Active Project: {st.session_state.active_project}")
+
+with st.expander("📂 Project Manager", expanded=False):
+    # ROW 1: LOAD & CREATE
+    col_load, col_create = st.columns([1, 1])
+    
+    with col_load:
+        st.caption("Load Existing")
+        existing = [d for d in os.listdir(BASE_PROJECT_DIR) if os.path.isdir(os.path.join(BASE_PROJECT_DIR, d))]
+        load_name = st.selectbox("Select Project:", options=existing, label_visibility="collapsed")
+        if st.button("🚀 Load"): 
+            st.session_state.active_project = load_name
+            st.rerun()
+            
+    with col_create:
+        st.caption("Create New")
+        new_p = st.text_input("New Name:", placeholder="Project Name...", label_visibility="collapsed")
+        if st.button("➕ Create"):
+            if new_p.strip(): 
+                get_project_paths(new_p.strip())
+                st.session_state.active_project = new_p.strip()
+                st.rerun()
+
+    # ROW 2: DELETE (Danger Zone)
+    st.markdown("---")
+    st.caption("🗑️ Delete Project (Permanent)")
+    col_del_sel, col_del_btn = st.columns([3, 1])
+    
+    with col_del_sel:
+        # Filter out 'General' if you want to protect it, or allow all
+        del_opts = [""] + [e for e in existing if e != "General"] 
+        del_target = st.selectbox("Select to Delete:", del_opts, index=0, label_visibility="collapsed")
+        
+    with col_del_btn:
+        if st.button("❌ DELETE"):
+            if del_target and del_target.strip():
+                try:
+                    dir_to_remove = os.path.join(BASE_PROJECT_DIR, del_target)
+                    shutil.rmtree(dir_to_remove)
+                    
+                    # If we deleted the active project, fallback to General
+                    if st.session_state.active_project == del_target:
+                        st.session_state.active_project = "General"
+                        
+                    st.success(f"Deleted {del_target}")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Error: {e}")
+            else:
+                st.warning("Select a project first.")
+
+# --- 6. SIDEBAR (FULL CONTROL CENTER) ---
+with st.sidebar:
+# [START HYDRATION BLOCK] ---------------------------------------
+    # 💧 HYDRATION: Smart Load
+    if "loaded_slots_metadata" in st.session_state and st.session_state.active_project:
+        try:
+            proj_db = db.get_project_db_path(BASE_PROJECT_DIR, st.session_state.active_project)
+            sys_db = db.get_system_db_path(BASE_SYSTEM_DIR)
+            
+            for s_name, s_meta in st.session_state.loaded_slots_metadata.items():
+                
+                # CHECK TRUST FLAG
+                flag_key = f"fresh_update_{s_name}"
+                if st.session_state.get(flag_key, False):
+                    # A. TRUST MODE: Shadow just wrote to this. Do NOT load from DB.
+                    # Just consume the flag so next time we behave normally.
+                    del st.session_state[flag_key]
+                    
+                    # Ensure widget key matches RAM (the empty string)
+                    widget_key = f"user_edit_{s_name}"
+                    if widget_key not in st.session_state:
+                        st.session_state[widget_key] = st.session_state.get(s_name, "")
+                        
+                else:
+                    # B. NORMAL MODE: Force load from Disk (fixes Cold Start)
+                    content = db.load_slot(proj_db, sys_db, s_name, s_meta['scope'])
+                    st.session_state[s_name] = content
+                    
+                    widget_key = f"user_edit_{s_name}"
+                    current_widget_val = st.session_state.get(widget_key, "")
+                    if current_widget_val != content:
+                        if widget_key in st.session_state:
+                            del st.session_state[widget_key]
+                        st.session_state[widget_key] = content
+                        
+        except Exception as e:
+            print(f"Hydration Error: {e}")
+    # [END HYDRATION BLOCK] -----------------------------------------
+
+    st.header("🎮 Control Center")
+    tab_desk, tab_brain, tab_config = st.tabs(["🛠️ Desk", "🧠 Brain", "⚙️ Config"])
+
+    # --- TAB 1: THE DESK (Telemetry & Actions) ---
+    with tab_desk:
+        # 1. LIVE PREVIEW TOGGLE
+        st.session_state.show_preview = st.toggle("👁️ Show Live Preview", value=st.session_state.show_preview)
+        
+        # 2. TELEMETRY GAUGES
+        st.markdown('<div class="section-header">⛽ ROLE TELEMETRY</div>', unsafe_allow_html=True)
+        
+        curr_chat = st.session_state.get('chat_engine_set', 'gemini-2.5-flash-lite')
+        curr_ingest = st.session_state.get('ingest_engine_set', 'gemini-2.5-flash-lite')
+        curr_shadow = st.session_state.get('shadow_engine_set', 'gemini-2.5-flash-lite')
+        
+        def draw_gauge(role_name, model_name, current_count):
+            limit = 50 if "pro" in model_name and "exp" not in model_name else 1500
+            if "exp" in model_name: limit = 50 
+            
+            pct = min(current_count / limit, 1.0)
+            short_model = model_name.replace("gemini-", "").replace("2.5-", "")
+            
+            st.caption(f"**{role_name}** ({short_model})")
+            st.progress(pct)
+            st.text(f"{current_count} / {limit} ops")
+            if pct > 0.9: st.error(f"🛑 Limit Near")
+
+        draw_gauge("Chat Loop", curr_chat, st.session_state.role_stats["chat"])
+        draw_gauge("Ingest (Deep Read)", curr_ingest, st.session_state.role_stats["ingest"])
+        draw_gauge("Shadow (Background)", curr_shadow, st.session_state.role_stats["shadow"])
+
+        # 3. INPUT STREAM
+        st.markdown('<div class="section-header">📥 INPUT STREAM</div>', unsafe_allow_html=True)
+        
+        paths = get_project_paths(st.session_state.active_project)
+        asset_dir = paths["assets"]
+        
+        up = st.file_uploader("Upload Asset", type=['pdf', 'txt'], label_visibility="collapsed")
+        if up: 
+            with open(os.path.join(asset_dir, up.name), "wb") as f: f.write(up.getbuffer())
+        
+        options = os.listdir(asset_dir)
+        last_sel = st.session_state.get('last_sel_assets', [])
+        default_sel = [o for o in options if o in last_sel and o not in st.session_state.auto_deselect_list]
+        sel_assets = st.multiselect("Active Context:", options=options, default=default_sel)
+        st.session_state.last_sel_assets = sel_assets
+        st.session_state.auto_deselect_list = []
+        
+       # DEEP READ BUTTON (With Lead-Time Prediction)
+        if st.button("🔮 Deep Read Assets"):
+            if not sel_assets:
+                st.error("Select files first.")
+            else:
+                try:
+                    # 1. THE PRE-FLIGHT AUDIT (PhD Operations Optimization)
+                    raw_asset_content = get_asset_content(sel_assets, asset_dir)
+                    total_chars = len(raw_asset_content)
+            
+                    # Metric: ~5,000 chars per minute is a safe processing baseline
+                    est_minutes = round(total_chars / 5000, 1) 
+            
+                    st.info(f"📊 **Lead-Time Forecast:** {total_chars:,} chars detected. Estimated Process Time: {est_minutes} min.")
+            
+                    if est_minutes > 8:
+                        st.warning("⚠️ **Risk Alert:** Estimated time approaches the 10-minute timeout. Monitor progress bar.")
+
+                    # 2. PROCEED TO CHUNKING
+                    w_eng = st.session_state.get('ingest_engine_set', 'gemini-2.5-flash-lite')
+                    genai.configure(api_key=st.secrets.get("GEMINI_API_KEY", default_key))
+                    read_model = genai.GenerativeModel(w_eng) 
+            
+                    chunks = chunk_text(raw_asset_content, chunk_size=15000)
+                    progress_bar = st.progress(0, text="Initializing Deep Read...")
+                    
+                    for i, chunk in enumerate(chunks):
+                        st.session_state.role_stats["ingest"] += 2
+                        current_pct = (i + 1) / len(chunks)
+                        progress_bar.progress(current_pct, text=f"Processing Segment {i+1} of {len(chunks)}...")
+                        
+                        # --- PASS 1: Master Record (Fact Integration) ---
+                        p_record = f"""
+                        [SYSTEM JOB: DATA MERGE]
+                        TARGET: Update the Master Record with facts from this new segment.
+                        CURRENT RECORD: {st.session_state.get('MI_Master_Record','(Empty)')}
+                        NEW SEGMENT: {chunk}
+                        
+                        INSTRUCTIONS:
+                        1. INTEGRATE new facts (Financials, Tech, Dates) from this segment into the Record.
+                        2. FORMAT: Markdown (## Headers, - Bullets). NO JSON.
+                        3. REWRITE the Record to be complete, maintaining the existing hierarchy.
+                        """
+                        resp_rec = read_model.generate_content(p_record)
+                        st.session_state.MI_Master_Record = resp_rec.text
+                        
+                        # --- PASS 2: Frontier (Gap Analysis) ---
+                        p_frontier = f"""
+                        [SYSTEM JOB: GAP ANALYSIS]
+                        TARGET: Update the 'Frontier' (Unknowns & Risks) based on this information.
+                        NEW MASTER RECORD: {st.session_state.MI_Master_Record}
+                        NEW SEGMENT DATA: {chunk}
+                        CURRENT FRONTIER: {st.session_state.get('MC_Frontier','')}
+                        
+                        INSTRUCTIONS:
+                        1. What is MISSING? (e.g. "No marketing budget").
+                        2. What assumptions are weak based on this segment?
+                        3. List as questions/risks in the Frontier using Telegraph Style.
+                        FORMAT: Risk: [Name]. Mitigation: [Fragment]. Status: [Status].
+                        """
+                        resp_front = read_model.generate_content(p_frontier)
+                        st.session_state.MC_Frontier = resp_front.text
+
+                        # --- CHECKPOINT: Save after every chunk (Portalocker Protected) ---
+                        save_state_dict = {k: st.session_state.get(k,'') for k in CORE_SCHEMA.values()}
+                        save_state_dict["messages"] = st.session_state.messages
+                        save_project_state(save_state_dict, st.session_state.active_project)
+
+                    st.success(f"Successfully processed {len(chunks)} segments.")
+                    st.rerun()
+
+                except Exception as e: st.error(f"Deep Read Error: {e}")
+
+        # 4. ACTION DECK (Harvest & Spark)
+        st.markdown("---")
+        st.caption("Active Operations")
+        col_act1, col_act2 = st.columns(2)
+        
+# HARVEST (Integrated Chunking + Interrogative Mining + Decoupling + JSON-Safe Merge)
+        if col_act1.button("🚜 Harvest Chat"):
+            # 1. SET TRAFFIC LIGHT TO RED
+            st.session_state["harvest_in_progress"] = True
+            try:
+                full_history = "\n".join([f"{m['role']}: {m['content']}" for m in st.session_state.messages])
+                
+                # 2. CHUNK HISTORY (Safe processing for long conversations)
+                # 12,000 chars ensures we stay well within the model's high-attention window
+                history_chunks = chunk_text(full_history, chunk_size=12000) 
+                
+                with st.spinner(f"Harvesting {len(history_chunks)} conversation segments..."):
+                    s_eng = st.session_state.get('shadow_engine_set', 'gemini-2.5-flash-lite')
+                    genai.configure(api_key=st.secrets.get("GEMINI_API_KEY", default_key))
+                    harvest_model = genai.GenerativeModel(s_eng)
+                    
+                    for i, h_chunk in enumerate(history_chunks):
+                        st.session_state.role_stats["ingest"] += 1 
+                        
+                        # We pull the FRESH state at the start of every loop iteration
+                        mr_text = st.session_state.get('MI_Master_Record','')
+                        fr_text = st.session_state.get('MC_Frontier','')
+                        
+# THE HYBRID PROMPT (Strict Format & Cumulative Record Constraints)
+                        p_harvest = f"""
+                        [SYSTEM JOB: DATA SYNC & DECOUPLED STORAGE]
+                        SEGMENT {i+1} of {len(history_chunks)}: {h_chunk}
+                        
+                        INPUTS:
+                        1. CURRENT MASTER RECORD: {mr_text}
+                        2. CURRENT FRONTIER: {fr_text}
+                        
+                        STEP 1: INTERROGATIVE MINING
+                        - Did the User ask questions in THIS SEGMENT that weren't fully answered?
+                        - Did the AI mention specific risks or missing data in THIS SEGMENT?
+                        - Extract specific technical decisions, dates, or specs from THIS SEGMENT.
+                        
+                        STEP 2: DECOUPLED COMPRESSION (THE CLEANUP)
+                        - REFACTOR MASTER RECORD: 
+                            a) LEDGER MODE: Permanent audit trail. APPEND ONLY. 
+                            b) NO SUMMARIES: Do not combine multiple specific fixes into one sentence. 
+                            c) NO DUPLICATES: If an entry exists in the record, do not add it again.
+                            d) MANDATORY FORMATTING: Use '##' for headers and '*' for bullet points. Every single item MUST be on its own line.
+                        
+                        - REFACTOR FRONTIER: 
+                            a) STRICT PURGE: If an item is marked 'Implemented' or 'New', MOVE it to the Master Record and DELETE it from the Frontier.
+                            b) BUCKET LOGIC: Group micro-technical risks (UTF-8, CSS, Parsing) under a single entry: 'System Robustness'.
+                            c) ONLY keep items that are 'Active', 'Planned', or 'Unanswered Questions'.
+                            d) FORMAT: Use ONLY 'Risk: [Name]. Mitigation: [Fragment]. Status: [Status].'
+                            e) CONSTRAINT: Use 2-4 word fragments. No bold, no bullets, no headers.                       
+ 
+                       RETURN JSON STRUCTURE:
+                        {{
+                            "MI_Master_Record": "Updated record text...",
+                            "MC_Frontier": "Updated frontier text..."
+                        }}
+                        """
+                        
+                        try:
+                            # Generate content and clean JSON response
+                            resp = harvest_model.generate_content(p_harvest)
+                            text_resp = resp.text.strip()
+                            
+                            if text_resp.startswith("```"):
+                                text_resp = text_resp.split("```")[1]
+                                if text_resp.startswith("json"): text_resp = text_resp[4:]
+                            
+                            # Update session state for the next iteration in the loop
+                            updates = json.loads(text_resp)
+                            if "MI_Master_Record" in updates: 
+                                st.session_state.MI_Master_Record = updates["MI_Master_Record"]
+                            if "MC_Frontier" in updates: 
+                                st.session_state.MC_Frontier = updates["MC_Frontier"]
+
+                            # --- CHECKPOINT: State Persistence (Portalocker Protected) ---
+                            save_state_dict = {k: st.session_state.get(k,'') for k in CORE_SCHEMA.values()}
+                            save_state_dict["messages"] = st.session_state.messages
+                            #save_project_state(save_state_dict, st.session_state.active_project)
+                            save_project_state(save_state_dict, st.session_state.active_project, silent=True)
+                        except Exception as e:
+                            st.warning(f"Segment {i+1} parsing issue. System will attempt to continue. Error: {e}")
+
+                    st.success(f"Full Audit Complete. Processed {len(history_chunks)} segments.")
+                    # 2. SET TRAFFIC LIGHT TO GREEN
+                    st.session_state["harvest_in_progress"] = False
+                    st.rerun()
+
+            except Exception as e: 
+                st.session_state["harvest_in_progress"] = False
+                st.error(f"System Error: {e}")
+
+        # SPARK (Divergent)
+        if col_act2.button("⚡ Spark Insight"):
+            try:
+                c_eng = st.session_state.get('chat_engine_set', 'gemini-2.5-pro')
+                clean_msgs = [m for m in st.session_state.messages if "SHADOW LOGS" not in m["content"]]
+                st.session_state.role_stats["chat"] += 1
+                
+                with st.spinner("Connecting dots..."):
+                    genai.configure(api_key=st.secrets.get("GEMINI_API_KEY", default_key))
+                    spark_model = genai.GenerativeModel(c_eng)
+                    
+                    p = f"""
+                    [SYSTEM JOB: LATERAL THINKING]
+                    ROLE: You are the 'Outlier Collaborator'. Your goal is to trigger Emergent Insight.
+                    CONTEXT:
+                    Master Record (Facts): {st.session_state.get('MI_Master_Record','')}
+                    Frontier (Unknowns): {st.session_state.get('MC_Frontier','')}
+                    INSTRUCTIONS:
+                    1. Find two seemingly unrelated facts or constraints in the Record.
+                    2. Force a collision: Ask "What happens if we combine X and Y?" or "Does constraint X actually solve problem Y?"
+                    3. Propose a "Quadrant 3" Idea (High Uncertainty, High Potential).
+                    4. Be short, punchy, and provocative. Do not be polite.
+                    """
+                    resp = spark_model.generate_content(p)
+                    st.session_state.messages.append({"role": "model", "content": f"⚡ **SPARK:**\n{resp.text}"})
+                    st.rerun()
+            except Exception as e: st.error(f"Error: {e}")
+
+        # SAVE BUTTON
+        if st.button("💾 Save Project State", use_container_width=True):
+            save_state_dict = {k: st.session_state.get(k,'') for k in CORE_SCHEMA.values()}
+            save_state_dict["messages"] = st.session_state.messages
+            save_project_state(save_state_dict, st.session_state.active_project)
+            st.success("State Saved to Disk")
+
+        # 5. RECENT PROMPTS
+        with st.expander("⏮️ Recent Prompts"):
+            user_msgs = [m["content"] for m in st.session_state.messages if m["role"] == "user"]
+            unique_msgs = list(dict.fromkeys(user_msgs))
+            for msg in reversed(unique_msgs[-5:]):
+                st.code(msg, language="markdown")
+
+        # 6. EMERGENCY TOOLS
+        with st.expander("🚨 Danger Zone"):
+            if st.button("🧹 Wipe Chat Only"):
+                st.session_state.messages = []
+                save_state_dict = {k: st.session_state.get(k,'') for k in CORE_SCHEMA.values()}
+                save_state_dict["messages"] = []
+                save_project_state(save_state_dict, st.session_state.active_project)
+                st.rerun()
+                
+            if st.button("🔴 Purge ALL Context"):
+                st.session_state.messages = []
+                st.session_state.temp_web_ctx = "" 
+                save_state_dict = {k: st.session_state.get(k,'') for k in CORE_SCHEMA.values()}
+                save_state_dict["messages"] = []
+                save_project_state(save_state_dict, st.session_state.active_project)
+                st.rerun()
+# --- TAB 2: THE BRAIN (SQLite Integrated) ---
+    with tab_brain:
+        # 1. FETCH DATA FROM DB (Updated for Provenance)
+        # OLD LINE (Causing Error): db_path = db.get_db_path(...)
+        
+        # NEW LINES:
+        proj_db = db.get_project_db_path(BASE_PROJECT_DIR, st.session_state.active_project)
+        sys_db = db.get_system_db_path(BASE_SYSTEM_DIR)
+        
+        # We also need the active lens for the query
+        active_lens = st.session_state.get('selected_lens_name', None)
+        
+        # Fetch ALL slots using the new Loader
+        all_slots_dict = db.load_all_slots(proj_db, sys_db, active_lens)
+        
+        # Convert dict back to list of metadata for the UI loop
+        # (Since load_all_slots returns {name: {metadata}} in the new version)
+        all_slots = list(all_slots_dict.values())
+        
+        # Separate Core vs User for cleaner UI
+        user_slots = [s for s in all_slots if s['slot_type'] == 'user']
+
+        # --- A. MASTER RECORD (The Truth) ---
+        with st.expander("Global & Master Record", expanded=True):
+            # 1. Global Profile (Small)
+            st.caption("Global Kernel")
+            new_global = st.text_area("Global Profile", value=global_profile, height=68, label_visibility="collapsed")
+            if new_global != global_profile: save_global_profile(new_global); st.rerun()
+            
+            st.markdown("---")
+            st.caption("Master Record (Project Specs)")
+            
+            # 2. READER MODE (Rendered Markdown)
+            # We pull directly from session state which is now synced with DB
+            with st.container(height=300, border=True):
+                st.markdown(st.session_state.get('MI_Master_Record', '*No records yet.*'))
+            
+            # 3. EDIT MODE (Simple Frontier Style)
+            with st.expander("✏️ Edit Raw Master Record"):
+                st.session_state.MI_Master_Record = st.text_area(
+                    "Master Record Input", 
+                    value=st.session_state.get('MI_Master_Record', ''), 
+                    height=300,
+                    label_visibility="collapsed"
+                    # Notice: NO key= parameter. This prevents the lock.
+                )
+
+        # --- B. PROJECT CONTEXT (The Strategy) ---
+        with st.expander("Project Context"):
+            c1, c2 = st.columns(2)
+            with c1:
+                st.session_state.MI_Project_Status = st.text_area("Status:", value=st.session_state.get('MI_Project_Status', ''), height=150)
+            with c2:
+                st.session_state.MI_Sticky_Notes = st.text_area("Sticky Notes (Rules):", value=st.session_state.get('MI_Sticky_Notes', ''), height=150)
+
+        # --- C. METACOGNITION (The Frontier) ---
+        with st.expander("Metacognition", expanded=True):
+            st.markdown("### 🔭 The Frontier")
+            
+            # 1. VISUALIZER (The Decoder Ring - RESTORED)
+            frontier_text = st.session_state.get('MC_Frontier', '')
+            if "Risk:" in frontier_text:
+                with st.expander("📊 Decoded Table View", expanded=True):
+                    try:
+                        import pandas as pd
+                        rows = []
+                        chunks = frontier_text.split("Risk:")
+                        for chunk in chunks:
+                            if len(chunk.strip()) < 5: continue
+                            clean_chunk = chunk.strip(" -*•\n")
+                            r_text, m_text, s_text = clean_chunk, "-", "-"
+                            
+                            if "Mitigation:" in clean_chunk:
+                                parts = clean_chunk.split("Mitigation:")
+                                r_text = parts[0].strip(" .:")
+                                rem = parts[1]
+                                if "Status:" in rem:
+                                    s_parts = rem.split("Status:")
+                                    m_text = s_parts[0].strip(" .:")
+                                    s_text = s_parts[1].strip(" .:")
+                                else:
+                                    m_text = rem.strip(" .:")
+                            
+                            rows.append({"Risk": r_text, "Mitigation": m_text, "Status": s_text})
+                        
+                        if rows:
+                            df = pd.DataFrame(rows)
+                            st.dataframe(
+                                df, 
+                                use_container_width=True, 
+                                hide_index=True,
+                                column_config={
+                                    "Risk": st.column_config.TextColumn("Risk", width="small"),
+                                    "Mitigation": st.column_config.TextColumn("Mitigation", width="medium"),
+                                    "Status": st.column_config.TextColumn("Status", width="small"),
+                                }
+                            )
+                    except: st.caption("Visualizer waiting for standard format...")
+            
+            # 2. EDITOR (Raw)
+            with st.expander("✏️ Edit Raw Frontier"):
+                st.session_state.MC_Frontier = st.text_area(
+                    "Frontier Input", 
+                    value=frontier_text, 
+                    height=200,
+                    label_visibility="collapsed",
+                    help="Format: Risk: X. Mitigation: Y. Status: Z."
+                )
+
+            st.markdown("---")
+            st.session_state.MC_Assumptions = st.text_area("Assumptions:", value=st.session_state.get('MC_Assumptions', ''), height=68)
+            st.session_state.MC_Blindspots = st.text_area("Blindspots:", value=st.session_state.get('MC_Blindspots', ''), height=68)
+
+
+# --- D. USER DRAFTS (With Provenance & Purpose) ---
+        st.markdown("### 📝 Active Drafts & Code")
+    
+        # 1. Creator Logic with Scope & Purpose
+        with st.container():
+            c_name, c_scope = st.columns([1, 1])
+            with c_name:
+                new_draft_name = st.text_input("Slot Name", placeholder="e.g. Script_v1", label_visibility="collapsed")
+            with c_scope:
+                new_scope = st.selectbox("Scope", ["Project", "Global", "Lens"], label_visibility="collapsed")
+            
+            # NEW: Purpose Input
+            new_desc = st.text_input("Purpose / Instructions for AI", placeholder="e.g. 'Raw notes for the Q3 report. Do not delete.'")
+            
+        if st.button("➕ Create Slot", use_container_width=True):
+            if new_draft_name:
+                clean_name = new_draft_name.strip().replace(" ", "_")
+                
+                # Logic to determine Owner ID
+                owner = "system"
+                if new_scope == "Lens":
+                    owner = st.session_state.get('selected_lens_name', 'General')
+                elif new_scope == "Project":
+                    owner = st.session_state.active_project
+                
+                # Save via the new Router
+                proj_db = db.get_project_db_path(BASE_PROJECT_DIR, st.session_state.active_project)
+                sys_db = db.get_system_db_path(BASE_SYSTEM_DIR)
+                
+                db.save_slot(
+                    proj_db, sys_db, 
+                    clean_name, "", 
+                    slot_type="user", 
+                    description=new_desc if new_desc else "User Draft", # <--- SAVES PURPOSE
+                    scope=new_scope.lower(), 
+                    owner_id=owner
+                )
+                
+                # Force Auto-Registration in Session State immediately (No refresh needed)
+                if "loaded_slots_metadata" not in st.session_state: st.session_state.loaded_slots_metadata = {}
+                st.session_state.loaded_slots_metadata[clean_name] = {
+                    "slot_name": clean_name,
+                    "slot_type": "user",
+                    "scope": new_scope.lower(),
+                    "owner_id": owner,
+                    "description": new_desc if new_desc else "User Draft",
+                    "content": ""
+                }
+                
+                st.session_state.loaded_project = None  # Force Smart Loader to re-verify on next run
+                st.rerun()
+
+        # 2. Renderer Logic (Bridge Pattern + Nuclear Delete)
+        loaded_meta = st.session_state.get("loaded_slots_metadata", {})
+        user_slots = [v for k, v in loaded_meta.items() if v['slot_type'] == 'user']
+    
+        if user_slots:
+            # Sort by Scope then Name
+            user_slots.sort(key=lambda x: (x['scope'], x['slot_name']))
+            u_tabs = st.tabs([f"{s['slot_name']} ({s['scope'][0].upper()})" for s in user_slots])
+        
+            for i, slot in enumerate(user_slots):
+                with u_tabs[i]:
+                    s_key = slot['slot_name']         # Data Key
+                    w_key = f"user_edit_{s_key}"      # Widget Key
+                
+                    # Provenance & Purpose Badge
+                    scope_icon = "📁"
+                    if slot['scope'] == 'global': scope_icon = "🌐"
+                    elif slot['scope'] == 'lens': scope_icon = "👓"
+                    
+                    # Display the Purpose clearly
+                    desc_text = slot.get('description', 'User Draft')
+                    st.caption(f"{scope_icon} **{slot['scope'].upper()}** | 🎯 {desc_text}")
+
+                    # 1. SYNC BRIDGE: Data -> Widget (Fixes "Empty Box" Bug)
+                    if w_key not in st.session_state:
+                         st.session_state[w_key] = st.session_state.get(s_key, "")
+                    
+                    # 2. RENDER WIDGET
+                    st.text_area(
+                        "Content", 
+                        height=400, 
+                        key=w_key, 
+                        label_visibility="collapsed"
+                    )
+                    
+                    # 3. SYNC BRIDGE: Widget -> Data
+                    st.session_state[s_key] = st.session_state[w_key]
+                    
+                    # 4. NUCLEAR DELETE
+                    if st.button(f"🗑️ Delete {s_key}", key=f"del_{s_key}"):
+                        # A. Delete from Disk
+                        proj_db = db.get_project_db_path(BASE_PROJECT_DIR, st.session_state.active_project)
+                        sys_db = db.get_system_db_path(BASE_SYSTEM_DIR)
+                        db.delete_slot(proj_db, sys_db, s_key, slot['scope'])
+                        
+                        # B. Clear RAM
+                        if s_key in st.session_state: del st.session_state[s_key]
+                        if w_key in st.session_state: del st.session_state[w_key]
+                        
+                        # C. BURN THE INDEX
+                        st.session_state.loaded_project = None 
+                        st.rerun()
+# --- TAB 3: CONFIG ---
+    with tab_config:
+        st.markdown('<div class="section-header">⚙️ ENGINE ROOM</div>', unsafe_allow_html=True)
+  
+# UPDATED MODEL LIST (Includes High-Quota Gemma Models)
+        model_options = [
+            "gemini-2.5-flash-lite", 
+            "gemini-3-flash", 
+            "gemma-3-27b-it",  # Try 2 first, or 3 if available in your region
+#            "gemma-3-9b-it"    # Very fast, high quota
+        ]
+        
+        chat_engine = st.selectbox("Chat Engine:", model_options, index=0)
+        st.session_state.chat_engine_set = chat_engine
+        
+        ingest_engine = st.selectbox("Ingest Engine:", model_options, index=0, help="For Deep Read & Docs")
+        st.session_state.ingest_engine_set = ingest_engine
+        
+        shadow_engine = st.selectbox("Shadow Engine:", model_options, index=2,help="For Background Triage") # Default to Gemma for background tasks
+        st.caption("ℹ️ *Recommend 'Gemma' for Shadow to save costs.*")
+        st.session_state.shadow_engine_set = shadow_engine
+      
+        #chat_engine = st.selectbox("Chat Engine:", ["gemini-2.5-flash-lite", "gemini-2.5-pro", "gemini-3.0-pro-exp"], index=0)
+        #st.session_state.chat_engine_set = chat_engine
+        
+        #ingest_engine = st.selectbox("Ingest Engine:", ["gemini-2.5-flash-lite", "gemini-2.5-pro"], index=0, help="For Deep Read & Docs")
+        #st.session_state.ingest_engine_set = ingest_engine
+        
+        #shadow_engine = st.selectbox("Shadow Engine:", ["gemini-2.5-flash-lite", "gemini-2.5-pro"], index=0, help="For Background Triage")
+        #st.caption("ℹ️ *Recommend 'Flash-Lite' for Shadow to save costs.*")
+        #st.session_state.shadow_engine_set = shadow_engine
+        
+        domain_files = [f.replace(".txt", "") for f in os.listdir(DOMAINS_DIR) if f.endswith(".txt")]
+        selected_domain = st.selectbox("Domain Lens:", domain_files)
+        st.session_state.selected_lens_name = selected_domain # <--- CRITICAL FOR LENS SCOPE
+        domain_content = load_domain_content(selected_domain) 
+       
+        st.markdown("---")
+        st.caption("Hyperparameters")
+        temp_val = st.slider("Temperature", 0.0, 2.0, 0.7, 0.1)
+        top_p_val = st.slider("Top-P", 0.0, 1.0, 0.9, 0.05)
+        memory_depth = st.slider("Context Depth (Turns)", 1, 10, 3)
+        
+        st.markdown("---")
+        full_ctx = str(st.session_state.messages) + st.session_state.temp_web_ctx
+        for k in CORE_SCHEMA.values(): full_ctx += st.session_state.get(k, "")
+        est_tokens = estimate_tokens(full_ctx)
+        st.caption(f"Context Weight: {est_tokens:,} tokens")
+        st.progress(min(est_tokens / 1000000, 1.0))
+
+        st.markdown("---")
+        st.caption("🚑 Data Rescue")
+        if st.button("♻️ Restore from .bak Files"):
+            proj_dir = os.path.join(BASE_PROJECT_DIR, st.session_state.active_project)
+            db_path = db.get_project_db_path(BASE_PROJECT_DIR, st.session_state.active_project)
+        
+            # Manual Rescue Logic
+            restore_map = {
+                "MI_Master_Record": "summary.txt.bak",
+                "MC_Frontier": "frontier.txt.bak",
+                "MI_Project_Status": "status.txt.bak",
+                "MI_Sticky_Notes": "notes.txt.bak",
+                "MC_Assumptions": "assumptions.txt.bak",
+                "MC_Blindspots": "blindspots.txt.bak"
+            }
+        
+            conn = sqlite3.connect(db_path)
+            c = conn.cursor()
+            count = 0
+        
+            for key, filename in restore_map.items():
+                f_path = os.path.join(proj_dir, filename)
+                if os.path.exists(f_path):
+                    with open(f_path, "r", encoding="utf-8") as f:
+                        content = f.read()
+                        # Force Insert/Update
+                        c.execute('''
+                            INSERT INTO memory_slots (slot_name, content, slot_type, description, scope, last_updated)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(slot_name) DO UPDATE SET content=excluded.content
+                        ''', (key, content, 'core', 'Restored File', 'project', datetime.now()))
+                        count += 1
+        
+            conn.commit()
+            conn.close()
+        
+            if count > 0:
+                st.success(f"Restored {count} files! Please Refresh.")
+            else:
+                st.warning("No .bak files found to restore.")
+
+# --- 7. CHAT INTERFACE ---
+if st.session_state.show_preview:
+    col_chat, col_preview = st.columns([1, 1])
+else:
+    col_chat = st.container(); col_preview = None
+
+with col_chat:
+    chat_container = st.container(height=500)
+    with chat_container:
+        for m in st.session_state.messages:
+            with st.chat_message(m["role"]): st.markdown(m["content"])
+
+# --- 8. PREVIEW COLUMN (SMART RENDERER) ---
+if st.session_state.show_preview and col_preview:
+    with col_preview:
+        st.subheader("📋 Memory & Artifacts")
+        
+        # A. HTML ARTIFACTS (Graphs/visuals)
+        if st.session_state.messages:
+            last_msg = st.session_state.messages[-1]
+            if last_msg["role"] == "model":
+                html_content = extract_html(last_msg["content"])
+                if html_content:
+                    st.success("🖼️ Live Artifact Detected")
+                    with st.expander("Show Rendered View", expanded=True):
+                        components.html(html_content, height=600, scrolling=True)
+
+        # B. WEB CONTEXT
+        if st.session_state.temp_web_ctx:
+            st.info("🌐 **WEB CONTENT ACTIVE**")
+            with st.expander("View Scraped Data"): st.write(st.session_state.temp_web_ctx[:500] + "...")
+
+        st.markdown("---")
+
+        # C. MASTER RECORD (Reader Mode)
+        st.caption("📖 Master Record")
+        with st.container(height=300, border=True):
+            st.markdown(st.session_state.get('MI_Master_Record', '*No records yet.*'))
+        
+        # D. FRONTIER (Table Mode)
+        st.caption("🔭 The Frontier")
+        frontier_text = st.session_state.get('MC_Frontier', '')
+        
+        if "Risk:" in frontier_text:
+            try:
+                import pandas as pd
+                rows = []
+                chunks = frontier_text.split("Risk:")
+                for chunk in chunks:
+                    if not chunk.strip(): continue
+                    r_text, m_text, s_text = chunk, "-", "-"
+                    
+                    if "Mitigation:" in chunk:
+                        parts = chunk.split("Mitigation:")
+                        r_text = parts[0].strip(" .")
+                        rem = parts[1]
+                        if "Status:" in rem:
+                            s_parts = rem.split("Status:")
+                            m_text = s_parts[0].strip(" .")
+                            s_text = s_parts[1].strip(" .")
+                        else:
+                            m_text = rem.strip(" .")
+                    else:
+                        r_text = chunk.strip(" .")
+                    
+                    rows.append({"Risk": r_text, "Mitigation": m_text, "Status": s_text})
+                
+                if rows:
+                    df = pd.DataFrame(rows)
+                    st.dataframe(df, use_container_width=True, hide_index=True)
+            except: 
+                # Fallback if parsing fails
+                st.warning(frontier_text)
+        else:
+            # Fallback if not in Telegraph Style
+            st.warning(frontier_text)
+
+
+# --- 9. LOGIC (DEBUG MODE - ROLE COUNTING & SHADOW SELECT) ---
+if prompt := st.chat_input("Enter message..."):
+    st.session_state.messages.append({"role": "user", "content": prompt})
+    st.session_state.req_count += 1 
+    
+    # Flags
+    should_rerun = False
+    
+    # Validation & Defaults
+    mem_depth = memory_depth if 'memory_depth' in locals() else 3
+    history_to_send = st.session_state.messages[-(mem_depth * 2 + 1):-1]
+    active_assets = sel_assets if 'sel_assets' in locals() else []
+    injected_data = st.session_state.temp_web_ctx + "\n" + get_asset_content(active_assets, asset_dir)
+
+    # --- SAFETY RESET ---
+    if "harvest_in_progress" not in st.session_state: st.session_state.harvest_in_progress = False
+    shadow_logs = ["🚦 Status: Shadow Loop Initializing..."]
+
+    try:
+        genai.configure(api_key=st.secrets.get("GEMINI_API_KEY", default_key))
+        
+        # --- BUILD CONTEXT & MANIFEST ---
+        memory_block = ""
+        manifest_rows = [] 
+        context_files = [] 
+        
+        for key, slot_name in CORE_SCHEMA.items():
+             val = st.session_state.get(slot_name, "")
+             if val: 
+                 memory_block += f"--- {slot_name} (SYSTEM CORE) ---\n{val}\n\n"
+                 manifest_rows.append(f"| {slot_name:<20} | CORE    | System Source of Truth |")
+                 context_files.append(slot_name)
+        
+        if "loaded_slots_metadata" in st.session_state:
+            for slot_name, meta in st.session_state.loaded_slots_metadata.items():
+                if meta['slot_type'] == 'user':
+                     val = st.session_state.get(slot_name, "")
+                     desc = meta.get('description', 'User Attachment')
+                     manifest_rows.append(f"| {slot_name:<20} | USER    | {desc} |")
+                     if val: 
+                         memory_block += f"--- {slot_name} (USER FILE) ---\n{val}\n\n"
+                         context_files.append(slot_name)
+
+        manifest_table = (
+            "--- MEMORY SLOT MANIFEST ---\n"
+            "| SLOT NAME            | TYPE    | PURPOSE/CONTENT        |\n"
+            "|----------------------|---------|------------------------|\n"
+            + "\n".join(manifest_rows) + "\n"
+        )
+
+        sys_instr = (
+            f"--- GLOBAL USER KERNEL ---\n{global_profile}\n\n"
+            f"--- DOMAIN LENS ({selected_domain}) ---\n{domain_content}\n\n"
+            f"{manifest_table}\n" 
+            f"--- MEMORY CORE CONTENT ---\n{memory_block}\n"
+            f"--- DATA STREAM ---\n{injected_data}\n\n"
+            "INSTRUCTIONS:\n"
+            "1. USE THE MANIFEST to understand the purpose of each file.\n"
+            "2. 'SYSTEM CORE' files are your brain.\n"
+            "3. 'USER FILES' are attachments. Read/Write/Delete them as requested.\n"
+        )
+        
+        # --- INJECT CONTEXT INTO PROMPT ---
+        context_header = ""
+        if context_files:
+            context_header = f"--- SYSTEM NOTICE: Active Files: {', '.join(context_files)} ---\n\n"
+        
+        final_prompt = context_header + prompt
+        
+        c_eng = chat_engine if 'chat_engine' in locals() else "gemini-2.5-flash-lite"
+        st.session_state.role_stats["chat"] += 1
+        
+        # --- ADAPTIVE LOADING ---
+        if "gemma" in c_eng:
+            model = genai.GenerativeModel(model_name=c_eng)
+            gemma_history = [{"role": m["role"], "parts": [m["content"]]} for m in history_to_send]
+            if gemma_history:
+                gemma_history[0]["parts"][0] = sys_instr + "\n\n" + gemma_history[0]["parts"][0]
+            else:
+                final_prompt = sys_instr + "\n\n" + final_prompt
+            chat = model.start_chat(history=gemma_history)
+        else:
+            model = genai.GenerativeModel(model_name=c_eng, system_instruction=sys_instr)
+            chat = model.start_chat(history=[{"role": m["role"], "parts": [m["content"]]} for m in history_to_send])
+        
+        # --- GENERATE ---
+        response = chat.send_message(final_prompt, generation_config={"temperature": temp_val if 'temp_val' in locals() else 0.7, "top_p": top_p_val if 'top_p_val' in locals() else 0.9})
+        
+        # --- OUTPUT SCRUBBER ---
+        clean_text = response.text
+        scrub_patterns = [r"--- SYSTEM NOTICE:.*?---", r"--- MEMORY SLOT MANIFEST ---", r"\| SLOT NAME.*?\|", r"\|-.*?\|", r"--- MEMORY CORE CONTENT ---", r"--- .*? \(SYSTEM CORE\) ---", r"--- .*? \(USER FILE\) ---", r"--- USER FILES ---"]
+        for p in scrub_patterns: clean_text = re.sub(p, "", clean_text, flags=re.DOTALL)
+        final_text = clean_text.strip()
+        
+        # Auto-Assimilation
+        consumed = re.findall(r"\[CONSUMED: (.*?)\]", final_text)
+        if consumed: 
+            st.session_state.auto_deselect_list = [c.strip() for c in consumed]
+            text_body = re.sub(r"\[CONSUMED: .*?\]", "", final_text).strip()
+            st.session_state.MI_Master_Record += f"\n\n--- ASSIMILATED: {consumed[0]} ---\n{text_body}"
+            final_text = text_body + f"\n\n*(✅ {consumed[0]} assimilated into Master Record)*"
+            if "WEB" in [c.strip() for c in consumed]: st.session_state.temp_web_ctx = ""
+
+        st.session_state.messages.append({"role": "model", "content": final_text})
+        
+        with st.chat_message("model"):
+            st.markdown(final_text)
+        
+        # --- 2. SHADOW LOOP (Hard-Gated De-Confliction) ---
+        if not st.session_state.get("harvest_in_progress", False):
+            try:
+                shadow_logs = ["🕵️ Shadow: Starting Loop..."]
+                
+                # A. LOAD STATE COPY
+                current_state_dict = {k: st.session_state.get(k,'') for k in CORE_SCHEMA.values()}
+                if "loaded_slots_metadata" in st.session_state:
+                    for k, meta in st.session_state.loaded_slots_metadata.items():
+                        if meta['slot_type'] == 'user':
+                            current_state_dict[k] = st.session_state.get(k, '')
+                
+                # B. SAFETY CLIPPER
+                SAFE_LIMIT = 30000 
+                if len(current_state_dict.get('MI_Master_Record', '')) > SAFE_LIMIT:
+                    current_state_dict['MI_Master_Record'] = current_state_dict['MI_Master_Record'][:SAFE_LIMIT] + "..."
+                    
+                # C. FILTER HISTORY
+                recent_history = [m for m in st.session_state.messages if "**🕵️ SHADOW LOGS**" not in m["content"]]        
+                
+                # D. SELECT ENGINE
+                s_eng = st.session_state.get('shadow_engine_set', 'gemma-3-27b-it')
+                
+                st.session_state.role_stats["shadow"] += 1
+                updates, logs_str = run_shadow_dispatcher(recent_history, current_state_dict, domain_content, s_eng)
+                shadow_logs.append(logs_str)
+
+                # GATE 3: Write to Disk
+                if updates:
+                    for k, v in updates.items():
+                        
+                        # --- AUTO-REGISTRATION ---
+                        if k not in CORE_SCHEMA.values() and k not in st.session_state.get("loaded_slots_metadata", {}):
+                            if "loaded_slots_metadata" not in st.session_state: st.session_state.loaded_slots_metadata = {}
+                            new_meta = st.session_state.loaded_slots_metadata.copy()
+                            new_meta[k] = {
+                                "slot_name": k, "slot_type": "user", "scope": "project",
+                                "owner_id": st.session_state.active_project, "description": "AI Created", "content": v
+                            }
+                            st.session_state.loaded_slots_metadata = new_meta
+                            proj_db = db.get_project_db_path(BASE_PROJECT_DIR, st.session_state.active_project)
+                            sys_db = db.get_system_db_path(BASE_SYSTEM_DIR)
+                            db.save_slot(proj_db, sys_db, k, v, slot_type="user", description="AI Created", scope="project", owner_id=st.session_state.active_project)
+
+                        st.session_state[k] = v
+                        
+                        # 2. FORCE SYNC WIDGET & SET TRUST FLAG
+                        widget_key = f"user_edit_{k}"
+                        if widget_key in st.session_state:
+                            del st.session_state[widget_key]
+                        
+                        # THE FIX: Tell Sidebar to ignore DB for one cycle
+                        st.session_state[f"fresh_update_{k}"] = True
+
+                        st.toast(f"💾 Shadow Saved: [{k}]")
+ 
+                    try:
+                        # --- THE FINAL FIX: SAVE ALL SLOTS (USER + CORE) ---
+                        save_state_dict = {}
+                        
+                        # 1. Add Core
+                        for k in CORE_SCHEMA.values(): 
+                            save_state_dict[k] = st.session_state.get(k, '')
+                        
+                        # 2. Add User (THE MISSING LINK)
+                        if "loaded_slots_metadata" in st.session_state:
+                             save_state_dict["loaded_slots_metadata"] = st.session_state.loaded_slots_metadata
+                             for u_key in st.session_state.loaded_slots_metadata:
+                                 save_state_dict[u_key] = st.session_state.get(u_key, '')
+
+                        save_state_dict["messages"] = st.session_state.messages
+                        save_project_state(save_state_dict, st.session_state.active_project, silent=True)                                               
+                    except Exception as save_err:
+                        shadow_logs.append(f"⚠️ Save Warning: {save_err}")
+                    
+                    should_rerun = True
+                else:
+                    shadow_logs.append("💤 No updates required.")
+
+            except Exception as e: 
+                err_msg = str(e)
+                if "429" in err_msg or "ResourceExhausted" in err_msg:
+                    shadow_logs.append("🚦 429 Quota Hit - Skipping Shadow.")
+                else:
+                    st.error(f"Shadow Error: {err_msg}")
+                    shadow_logs.append(f"💀 CRASH: {err_msg}")
+        else:
+            shadow_logs.append("⏳ Skipped: Harvest In Progress.")
+
+    except Exception as e:
+        st.error(f"System Error: {e}")
+        shadow_logs = [f"System Crash: {e}"]
+
+    # --- RENDER DEBUGGER BEFORE RERUN ---
+    with st.expander("🕵️ Shadow Debugger", expanded=True): 
+        if isinstance(shadow_logs, list): st.code("\n".join(shadow_logs))
+        else: st.code(shadow_logs)
+
+    if should_rerun:
+        import time
+        time.sleep(1) 
+        st.rerun()

@@ -1,0 +1,108 @@
+# Gatewai II (v3.0) - Master Record
+
+## 1. Core Identity & Architecture
+
+* **System Name:** Gatewai II (Phase 3)
+* **Version:** 3.0 ("Mission Control")
+* **Philosophy:** "User as Executive; AI as Proposer."
+* **Architecture:** Hybrid RAM/Disk State Machine with **Gated Write Access**.
+* **Database:** Dual SQLite (`project.db` for content, `system.db` for assets).
+* **Backend:** Multi-Model Orchestration (Gemini 2.5 Flash/Pro + Gemma 3).
+
+## 2. User Interface Structure (Mission Control)
+
+* **Top Level (The Gate):**
+* **Staging Area:** Full-width visual diff tool. Intercepts *all* AI write attempts (Harvest & Shadow). Requires manual "Approve" or "Reject."
+
+
+* **Main Stage (Cognition):**
+* **Tab 1 (Co-Pilot):** Chat interface + Live Preview + Telemetry Gauges.
+* **Tab 2 (Editor):** Integrated IDE with **Context Toggles** (Active/Hidden) and Manual Save.
+
+
+* **Sidebar (Control Center):**
+* **Desk:** Input Stream, Deep Read, Harvest, Spark, History Surgeon.
+* **Manager:** Creation and Deletion of dynamic memory slots.
+* **Config:** Engine selection, Auto-Tune Lenses, Data Rescue.
+
+
+
+## 3. The 4-Engine Architecture
+
+* **Engine A: Chat (Co-Pilot)**
+* **Role:** Real-time conversational partner.
+* **Default:** `gemini-2.5-flash-lite` (Speed focus).
+* **Context:** Sees all "Active" slots + Web Context + Recent History.
+
+
+* **Engine B: Ingest (Deep Read)**
+* **Role:** Bulk processing of PDF/Text assets.
+* **Default:** `gemini-2.5-flash` (High volume).
+* **Output:** Direct injection into `MI_Master_Record`.
+
+
+* **Engine C: Harvest (The Archivist)**
+* **Role:** Periodic synchronization of Chat History → Database.
+* **Default:** `gemini-2.5-pro` (Reasoning focus).
+* **Logic:** Uses **Non-Destructive Merge** prompts to protect existing data (e.g., Book 1/2).
+
+
+* **Engine D: Shadow (The Observer)**
+* **Role:** Background process. Runs *after* every turn to analyze meta-cognition.
+* **Default:** `gemma-3-27b-it` or `gemini-2.5-flash-lite`.
+* **Output:** Updates `SI_Observed_Profile` and `MC_Blindspots`.
+
+
+
+## 4. The "Gatekeeper" Protocol (Write Safety)
+
+* **Mechanism 1: Smart Diff (Noise Filter)**
+* **Logic:** Before alerting the user, the system compares the "New" AI proposal against the "Old" Database version.
+* **Algorithm:** Uses JSON comparison first; falls back to trimmed string comparison.
+* **Result:** Ignores whitespace/formatting changes. Only flags semantic changes.
+
+
+* **Mechanism 2: The Staging Area (Human-in-the-Loop)**
+* **Logic:** If `Review Mode` is ON, no AI process can write to the DB.
+* **Action:** Updates are queued in `st.session_state.pending_updates`.
+* **UI:** A warning banner appears. User must click "✅ Approve" to commit.
+
+
+
+## 5. Context Strategy (Auto-Tune Lenses)
+
+* **Manual Control:**
+* **Active (🟢):** Injected into prompt.
+* **Hidden (🙈):** Saved to disk, invisible to AI.
+
+
+* **Smart Fetch v2 (Lazy Loading):**
+* **Trigger:** User prompt mentions a filename **OR** concepts in a file's Description.
+* **Action:** Temporarily injects the file for one turn.
+
+
+* **Auto-Tune Lenses (Config):**
+* **Presets:** Creative Story, Agile Strategy, PhD Operations, Technical Writing.
+* **Effect:** Instantly snaps **Temperature** and **Top-P** to optimal values for the domain.
+
+
+
+## 6. Memory Slot Manifest
+
+* **System Slots (Core):**
+* `MI_Master_Record`: The "Source of Truth" (Plot, Facts).
+* `MI_Project_Status`: Current phase and objective (Displayed on Dashboard).
+* `MC_Frontier`: Active risks, questions, and mitigation status.
+* `MC_Blindspots`: Logic gaps and missing perspectives (Shadow-managed).
+* `MC_Assumptions`: Unproven premises.
+* `SI_User_Profile`: Conscious user preferences (User-Edited).
+* `SI_Observed_Profile`: Subconscious user patterns (AI-Edited).
+
+
+
+## 7. Recovery & Integrity Tools
+
+* **Circuit Breaker:** JSON validation prevents corrupted AI output from reaching Staging.
+* **Archivist Prompt:** Enforces "Copy Exactly" rules for preserving untouched data sections.
+* **Data Rescue:** Restore capability from `.bak` files (generated on every save).
+* **History Surgeon:** Allows precise removal of specific chat turns to cure context poisoning.

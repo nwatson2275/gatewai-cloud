@@ -1,0 +1,89 @@
+# 📜 Project Mirror: Master Specifications
+**Version:** 2.1 (The "Centaur" Update)
+**Last Updated:** Dec 21, 2025
+
+## 1. Core Architecture
+The system is defined by **Role-Based Telemetry**, tracking *what job* is being done rather than just which hardware is running.
+
+### The Three Roles
+1.  **Chat Loop:** The foreground conversational partner.
+    * *Default Model:* `gemini-2.5-flash-lite` (or `pro` for heavy lifting).
+    * *Goal:* Interaction & immediate tasks.
+2.  **Ingest Engine:** The heavy lifter for reading files and mining history.
+    * *Default Model:* `gemini-2.5-flash-lite` (Cost effective).
+    * *Goal:* Processing large text blocks (Deep Read, Harvest).
+3.  **Shadow Engine:** The background "Secretary" running the OODA loop.
+    * *Default Model:* `gemini-2.5-flash-lite`.
+    * *Goal:* Triage, Routing, and Memory Management.
+
+---
+
+## 2. The Logic Kernels (The "Brain")
+
+### A. The Shadow Dispatcher (The "Fact-Future Matrix")
+* **The Problem:** Standard logging misses context (Status vs. Fact).
+* **The Solution:** A **2x2 Matrix** based on **Time** and **Certainty**. The Shadow Engine maps every sentence to one of three "Buckets":
+
+| Target File | Matrix Quadrant | Description |
+| :--- | :--- | :--- |
+| **[MI_Master_Record]** | **Hard / Present & Future** | **The "What" & "When".** Specifics, Specs, Costs, Deadlines, Scheduled Meetings, Names. |
+| **[MI_Project_Status]** | **Soft / Present** | **The "Why" & "How".** Strategy shifts, current sentiment, reasoning, pivots. |
+| **[MC_Frontier]** | **Unknown / Future** | **The "What If".** Open questions, missing variables, risks, and unverified assumptions. |
+
+* **The Rule:** The Shadow must filter out its own logs (`"SHADOW LOGS"`) from the input history to prevent recursion loops (The "Hall of Mirrors" effect).
+
+---
+
+## 3. Active Operations (The "Desk")
+
+### A. Deep Read (The Dual-Pass)
+We do not just "summarize" files. We run two distinct passes to populate the Matrix:
+1.  **Pass 1 (Ingest):** Extract hard facts into `MI_Master_Record`.
+2.  **Pass 2 (Critique):** Compare the new Record against the `MC_Frontier` to find missing holes/risks.
+
+### B. Harvest Chat (The Full Sweep)
+A manual override for when the Shadow misses things.
+* **Scope:** Scans the entire chat history (minus logs).
+* **Targets:** Updates `MI_Master_Record` (Facts), `MI_Project_Status` (Context), AND `MC_Frontier` (Risks) simultaneously.
+
+### C. Spark Insight (The Divergent Engine)
+* **Goal:** Create "Emergent Insight" (Quadrant 3).
+* **Mechanism:** Forces a collision between two unrelated nodes in the Record/Frontier.
+* **Output:** Direct injection into the chat stream as `⚡ **SPARK:**`.
+
+---
+
+## 4. Technical Guardrails
+
+### A. "Zombie Data" Prevention
+* **Issue:** `st.rerun()` reloads old data from disk before the new empty list is saved.
+* **Fix:** ALWAYS call `save_project_state()` immediately after clearing variables (Wipe/Purge) and *before* `st.rerun()`.
+
+### B. The UTF-8 Mandate
+* **Issue:** Windows crashes on arrows (→) and emojis.
+* **Fix:** Every `open(..., encoding="utf-8")` call must be explicit. No default system encoding allowed.
+
+### C. The Log Filter
+* **Issue:** The AI reads its own debug logs and hallucinates.
+* **Fix:** Hard filter: `if "SHADOW LOGS" not in m["content"]`. (Do not use emojis in the filter string; they are brittle).
+
+---
+
+## 5. File Structure (The Schema)
+
+| Filename | Variable Name | Purpose |
+| :--- | :--- | :--- |
+| `summary.txt` | `MI_Master_Record` | **Truth.** The Hard Facts. |
+| `status.txt` | `MI_Project_Status` | **Context.** The Vibe/Strategy. |
+| `sticky.txt` | `MI_Sticky_Notes` | **Rules.** User constraints. |
+| `frontier.txt` | `MC_Frontier` | **Gaps.** What we don't know. |
+| `assumptions.txt` | `MC_Assumptions` | **Risks.** What we might be wrong about. |
+| `blindspots.txt` | `MC_Blindspots` | **Unknown Unknowns.** |
+
+---
+
+## 6. Project Management
+* **Load:** Switch between project folders.
+* **Create:** Generate new folders with asset sub-dirs.
+* **Delete:** Permanent removal (via `shutil`).
+* **Smart Loader:** Only load from disk if `active_project` changes (prevents overwriting RAM edits).

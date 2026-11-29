@@ -1,0 +1,96 @@
+# 📜 Project Mirror: Master Specifications
+
+**Version:** 3.0 (The "Resilient Engine" Update)
+**Last Updated:** Dec 22, 2025
+
+## 1. Core Architecture
+
+The system is defined by **Role-Based Telemetry**, tracking *what job* is being done. Today's updates transitioned the engine from a "Document Editor" to a **"Cumulative Ledger."**
+
+### The Three Roles
+
+1. **Chat Loop:** Interaction & immediate tasks.
+* *Default Model:* `gemini-2.5-flash-lite` (Foreground priority).
+
+
+2. **Ingest Engine:** Sequential processing for files/history.
+* *Mechanism:* **Sequential Chunking (15k chars)** with checkpoint saves to prevent memory overflow or timeouts.
+
+
+3. **Shadow Engine:** Background "Secretary" running triage.
+* *Default Model:* `gemma-3-27b-it` (High-quota routing for background consistency).
+
+
+
+---
+
+## 2. The Logic Kernels (The "Brain")
+
+### A. The Master Record (The Ledger Protocol)
+
+* **The Problem:** AI tended to summarize or "clean up" older entries, causing data loss.
+* **The Solution:** **Ledger Mode.** The Master Record is now a permanent audit trail.
+* **Constraints:** **Append-Only.** Deletions and summarizations are strictly forbidden. Formatting is enforced via Markdown hierarchy (`##` Headers, `*` Bullets).
+
+### B. The Frontier (The Filtered Radar)
+
+* **Telegraph Style:** Uses 2–4 word fragments to minimize UI footprint.
+* **Bucket Protocol:** Aggressive categorization into three strategic nodes:
+1. **[Strategic Risk]:** Long-term viability and ROI.
+2. **[Infrastructure Scaling]:** Database transitions, server load, storage.
+3. **[System Robustness]:** Code stability, parsing, and security (Consolidates all micro-technical glitch logs).
+
+
+
+---
+
+## 3. Active Operations (The "Desk")
+
+### A. Deep Read (Predictive Analytics)
+
+* **Lead-Time Predictor:** Performs a "Pre-Flight Audit" of character counts before processing begins.
+* **Metric:** Estimates processing time based on ~5,000 chars/min to avoid the 600s Streamlit timeout.
+
+### B. Harvest Chat (The Multi-Stage Sync)
+
+* **Interrogative Mining:** Specifically extracts unanswered questions and unverified risks from the history.
+* **Decoupled Compression:** Separates the "Merge" into specific logic passes for the Record and the Frontier to prevent context leakage.
+
+---
+
+## 4. Technical Guardrails (The "Safety Net")
+
+### A. The Binary Semaphore (The Traffic Light)
+
+* **Mechanism:** `st.session_state["harvest_in_progress"]`.
+* **Rule:** When a manual Harvest starts, the background Shadow Dispatcher is **Hard-Gated** (paused). This eliminates write collisions by prioritizing User actions over background maintenance.
+
+### B. Priority Write Management
+
+* **The Problem:** Concurrent writes to `.txt` files caused "Write Buffer Full" warnings.
+* **The Fix:** 1.  **Portalocker Timeout:** Increased to 15s.
+2.  **Silent Save Override:** Background tasks (Shadow/Harvest) use `silent=True`, suppressing telemetry warnings. The system is "Self-Healing"—if a background save fails, it simply waits for the next turn to sync.
+
+### C. Context Protection (The Clipper)
+
+* **Safety Limit:** Background triage copy is clipped at **30,000 chars** (approx 7.5k tokens) to ensure the API response window stays open for the main conversational loop.
+
+---
+
+## 5. Active Frontier (The Strategic Path)
+
+| Priority | Risk | Mitigation | Status |
+| --- | --- | --- | --- |
+| **Critical** | **Database Solution** | Migrate to SQLite | Active/Planned |
+| **High** | **Infrastructure Scaling** | Lead-Time Monitoring | Active |
+| **Medium** | **Storage Costs** | Assess Cloud ROI | New/Question |
+| **Monitoring** | **Data Integrity** | Implement Checksums | New/Question |
+
+---
+
+## 6. Project Management
+
+* **Binary Semaphore:** Prevents "hall-of-mirrors" hallucinations during high-intensity sequential saves.
+* **UTF-8 Enforced:** Mandatory for all system and project-level file I/O to support specialized character rendering.
+
+**PhD Partner Status:** Stable. Resilient. Cumulative.

@@ -1,0 +1,90 @@
+# Gatewai II  (v2.3) - Master Record
+
+## 1. Core Identity & Architecture
+
+* **System Name:** Gatewai II (Phase 2)
+* **Version:** 2.3 ("The Cognitive IDE")
+* **Architecture:** Hybrid RAM/Disk State Machine with Split-Brain UI.
+* **Database:** Dual SQLite (`project.db` for content, `system.db` for assets).
+* **Frontend:** Streamlit (Reactive) with Immediate Render Injection.
+* **Backend:** Google GenAI (Gemini 2.0/Flash/Pro).
+
+## 2. User Interface Structure (Split-Brain)
+
+* **Sidebar (Operations):**
+* **Desk:** Telemetry, Input Stream, **History Surgeon** (Undo/Amputate).
+* **Manager:** Creation and Deletion of memory slots.
+* **Config:** Engine selection and Global Profile.
+
+
+* **Main Stage (Cognition):**
+* **Tab 1 (Co-Pilot):** Chat interface + **Live Preview Column** (Status, Master Record, Frontier).
+* **Tab 2 (Editor):** Integrated IDE with **Context Toggles** (Active/Hidden) and Manual Save.
+
+
+
+## 3. Context Strategy (The "Focus" Engine)
+
+* **State A: Active Context (High Cost, High IQ)**
+* **Mechanism:** Toggle Slot to **"Active" (🟢)** in Editor.
+* **Behavior:** Content is injected into *every* prompt. Use for current tasks only.
+
+
+* **State B: Passive Storage (Zero Cost)**
+* **Mechanism:** Toggle Slot to **"Hidden" (🙈)** in Editor.
+* **Behavior:** Content is saved to Disk but invisible to AI.
+* **Persistence:** Toggles are saved to `view_state.json` to survive reloads.
+
+
+* **State C: Smart Fetch (Lazy Loading)**
+* **Mechanism:** Mention a Hidden Slot's **exact name** in the chat (e.g., "Check `Book_2`").
+* **Behavior:** System temporarily injects that slot for *one turn only*.
+
+
+
+## 4. Data Ingestion Strategy (The "Bloat" Defense)
+
+* **Path A: Deep Read (Active Metabolism)**
+* **Target:** PDFs, Research Papers, Web Scrapes.
+* **Action:** AI digests text  Updates `MI_Master_Record`.
+* **Risk:** "Lossy Compression." **DO NOT use for Source Code.**
+
+
+* **Path B: Direct Slot (Lossless Storage)**
+* **Target:** Raw Code, Story Drafts, Character Lists.
+* **Action:** User creates Slot  Pastes Text  Toggles Visibility.
+* **Benefit:** Keeps the Master Record clean and the Code exact.
+
+
+
+## 5. The "Shadow" Pipeline & Governance
+
+* **Primary Loop:** Immediate User/AI Rendering  History Append.
+* **Secondary Loop (Shadow):** Background AI reads History  Updates Database.
+* **Safety Protocols:**
+* **Read-Only Identity:** Shadow AI ignores `SI_` files (prevents self-overwrite).
+* **Monologue Scrubber:** Removes internal "Chain of Thought" before rendering.
+* **Trust Flag:** `fresh_update_{slot}` logic prevents Editor race conditions.
+
+
+
+## 6. Memory Slot Manifest
+
+* **System Slots (Core):**
+* `SI_Identity`: (Global) The System Constitution. **Read-Only to Shadow.**
+* `MI_Master_Record`: (Project) Hard facts and established truths.
+* `MI_Project_Status`: (Project) Single-sentence strategic focus (displayed on Dashboard).
+* `MC_Frontier`: (Project) Active risks and known unknowns (Telegraph Style).
+
+
+* **User Slots (Dynamic):**
+* Managed via "Manager" Tab.
+* Editable via "Editor" Tab.
+
+
+
+## 7. Error Correction Tools
+
+* **Undo Last Turn:** Removes the last User+AI exchange (reverts context poisoning).
+* **History Surgeon:** Allows surgical removal of specific past turns (deep context repair).
+* **Clean Slate Load:** Forces empty state for new projects to prevent Session Leaks.

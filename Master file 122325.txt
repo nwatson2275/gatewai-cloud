@@ -1,0 +1,44 @@
+# System Centaur (v2.2) - Master Record
+
+## 1. Core Identity & Architecture
+* **System Name:** Gatewai II (Phase 2)
+* **Version:** 2.2 ("Shadow Sync" Update)
+* **Architecture:** Hybrid RAM/Disk State Machine.
+* **Database:** Dual SQLite (`project.db` for content, `system.db` for cross-project assets).
+* **Frontend:** Streamlit (Reactive).
+* **Backend:** Google GenAI (Gemini 2.5/3.0/Gemma).
+
+## 2. The "Shadow" Pipeline (Data flow)
+* **Primary Loop:** Chat AI generates response $\rightarrow$ Appends to History.
+* **Secondary Loop (Shadow):** Background AI reads History $\rightarrow$ Triages intent $\rightarrow$ Updates Database.
+* **Triage Logic:**
+    * **Facts:** $\rightarrow$ `MI_Master_Record`
+    * **Strategy:** $\rightarrow$ `MI_Project_Status`
+    * **Risks:** $\rightarrow$ `MC_Frontier`
+    * **User Drafts:** $\rightarrow$ Custom Slots (e.g., `mission_statement`, `script.txt`).
+* **Sanitization:** Shadow AI is "Silent." It outputs RAW DATA only. No confirmation messages.
+
+## 3. Persistence Mechanism (The "Trust Flag")
+* **The Problem:** Race condition between fast UI refresh and slow Disk write caused "flickering" or reverting data.
+* **The Fix:**
+    1.  **Shadow Loop:** Updates RAM, deletes widget state, and sets a `fresh_update_{slot}` flag.
+    2.  **Sidebar Hydration:** Checks for `fresh_update_{slot}` flag.
+        * **If Flag exists:** TRUST RAM (ignore Disk).
+        * **If Flag missing:** FORCE LOAD from Disk (handle Cold Start).
+    3.  **Save Logic:** The `save_project_state` function now includes `loaded_slots_metadata` to ensure User Slots are persisted to `project.db`.
+
+## 4. Memory Slot Manifest
+* **System Slots (Core):**
+    * `MI_Master_Record`: Hard facts, specs, and immutable truths.
+    * `MI_Project_Status`: Current strategic focus and active directives.
+    * `MI_Sticky_Notes`: Temporary rules and scratchpad.
+    * `MC_Frontier`: Active risks, unknowns, and "Telegraph Style" gap analysis.
+* **User Slots (Dynamic):**
+    * Created on-demand (e.g., `mission_statement`, `TV_advertisment_script`).
+    * Managed via "Legalized Creation" rules in the Shadow Dispatcher.
+
+## 5. Operational Constraints
+* **Hydration:** Sidebar must load data *before* rendering widgets to prevent "Empty Box" bugs.
+* **Widget Reset:** To programmatically update a text box, the code MUST `del st.session_state[widget_key]` before assigning the new value.
+* **Save Bundle:** The `save_state_dict` must explicitly iterate over `loaded_slots_metadata` to capture custom files.
+* **Empty Strings:** The Shadow AI is explicitly instructed that "Clear" or "Delete" means outputting `""` (Empty String), not a text confirmation.

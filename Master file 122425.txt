@@ -1,0 +1,49 @@
+# System Centaur (v2.3) - Master Record
+
+## 1. Core Identity & Architecture
+* **System Name:** Gatewai II (Phase 2)
+* **Version:** 2.3 ("The IDE Update")
+* **Architecture:** Hybrid RAM/Disk State Machine with Split-Brain UI.
+* **Database:** Dual SQLite (`project.db` for content, `system.db` for assets).
+* **Frontend:** Streamlit (Reactive).
+* **Backend:** Google GenAI (Gemini 2.5/3.0/Gemma).
+
+## 2. User Interface Structure (Split-Brain)
+* **Sidebar (Operations):**
+    * **Desk:** Telemetry, Input Stream, Action Deck (Harvest/Spark).
+    * **Manager:** Creation and Deletion of memory slots.
+    * **Config:** Engine selection and System Shutdown.
+* **Main Stage (Cognition):**
+    * **Tab 1 (Co-Pilot):** Chat interface for collaboration and quick queries.
+    * **Tab 2 (Editor):** Full-screen IDE for viewing and editing ALL slots (Core & User).
+
+## 3. Data Ingestion Strategy (The "Bloat" Defense)
+* **Path A: Deep Read (Active Metabolism)**
+    * **Use Case:** PDFs, Research Papers, Requirement Docs.
+    * **Mechanism:** AI analyzes text -> Rewrites `MI_Master_Record` & `MC_Frontier`.
+    * **Risk:** "Lossy Compression" and Context Bloat. **DO NOT** use for raw code.
+* **Path B: Direct Slot (Passive Storage)**
+    * **Use Case:** Raw Code, Story Drafts, Character Lists.
+    * **Mechanism:** User creates Slot -> Pastes Text -> Saves.
+    * **Benefit:** "Lossless Storage." Keeps Master Record clean and Harvest function fast.
+
+## 4. The "Shadow" Pipeline
+* **Primary Loop:** Chat AI generates response -> Appends to History.
+* **Secondary Loop (Shadow):** Background AI reads History -> Triages intent -> Updates Database.
+* **Sanitization:** Shadow AI operates in "Silent Mode" (Raw Data output only).
+
+## 5. Persistence Mechanism (The "Trust Flag")
+* **The Problem:** Race condition between fast UI refresh and slow Disk write.
+* **The Fix:**
+    1.  **Shadow Loop:** Updates RAM and sets `fresh_update_{slot}` flag.
+    2.  **Sidebar Hydration:** Checks flag. If present, trusts RAM. If absent, loads from Disk.
+    3.  **Save Logic:** `save_project_state` explicitly bundles User Slots + System Slots.
+
+## 6. Memory Slot Manifest
+* **System Slots (Core):**
+    * `MI_Master_Record`: Hard facts, specs, and immutable truths.
+    * `MI_Project_Status`: Current strategic focus.
+    * `MC_Frontier`: Active risks (Telegraph Style).
+* **User Slots (Dynamic):**
+    * Managed via the "Manager" tab.
+    * Editable via the "Editor" tab.
