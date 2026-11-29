@@ -15,7 +15,8 @@ FOOTPRINT_SLOT = "MC_Dimensional_Footprint"
 PORTFOLIO_SLOT = "SI_Portfolio_Reading"
 
 # Reflexive *outputs* that use respond-not-delete staging (not the KR_* texts).
-READING_OUTPUT_SLOTS = ("SI_Observed_Profile", FOOTPRINT_SLOT, PORTFOLIO_SLOT)
+# SI_Observed_Profile stays a normal preference/habit file (Approve/Reject).
+READING_OUTPUT_SLOTS = (FOOTPRINT_SLOT, PORTFOLIO_SLOT)
 
 KERNEL_SLOT_FILES = {
     "kr_diag.txt": "KR_diag",
@@ -27,7 +28,7 @@ KERNEL_SLOT_FILES = {
 
 KERNEL_DESCRIPTIONS = {
     "KR_diag": "Vitality diagnostic kernel — shapes chat readings (editable prototype).",
-    "KR_reflx": "Vitality reflexive kernel — shapes Shadow user readings (editable prototype).",
+    "KR_reflx": "Vitality reflexive kernel — shapes portfolio + project footprint readings (editable prototype).",
     "KR_boundary": "Vitality boundary kernel stub — wired only when non-empty.",
     "MC_Dimensional_Footprint": (
         "Which of the eight vitality dimensions this project actually touches. "
@@ -54,13 +55,13 @@ A reading names four things. If you cannot name all four from the workspace, say
 Produce the reading. Do not recommend. The recommendation is the settlement, and the settlement belongs to the party who bears the cost.
 """.strip()
 
-DEFAULT_KR_REFLX = """Alongside every reading, produce a shadow reading of the reader.
+DEFAULT_KR_REFLX = """Shape two vitality readings — not the habit/preference file (SI_Observed_Profile).
 
 Read across eight dimensions — metabolic, psychological, cultural, demographic, thermodynamic, ecological, energy, industrial.
 
 Two readings, different jobs:
-- Portfolio reading of the user: whole-workspace scale, over time. Report what is legible about the reader across the portfolio; name what cannot be seen. Background audit, not a project file.
-- Project footprint: the reduction — which subset this project actually touches; name what it cannot see. A reading of the project, not a user wellness score.
+- Portfolio reading of the user (SI_Portfolio_Reading): whole-workspace scale, over time. Report what is legible about the reader across the portfolio; name what cannot be seen. Background audit via Harvest, not a project file.
+- Project footprint (MC_Dimensional_Footprint): the reduction — which subset this project actually touches; name what it cannot see. A reading of the project, not a user wellness score.
 
 Where a dimension cannot be named from the workspace, say which one.
 

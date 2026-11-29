@@ -4348,8 +4348,8 @@ HARVEST_SLOT_CHARTERS = {
         "NOT open questions (Frontier), NOT next steps (Focus)."
     ),
     "SI_Observed_Profile": (
-        "Shadow reading of the reader across vitality dimensions that are legible from the workspace. "
-        "Proposed reading — not a wellness score, not project facts, not task lists."
+        "Observed user behavioral patterns and preferences. "
+        "NOT project facts, NOT task lists, NOT Frontier risks."
     ),
     FOOTPRINT_SLOT: (
         "Which of the eight vitality dimensions this project actually touches. "
@@ -4489,11 +4489,8 @@ SHADOW_SLOT_JOBS = {
         "Identify unproven premises actually being relied upon and update this file. Do not invent."
     ),
     "SI_Observed_Profile": (
-        "Produce a shadow reading of the reader from this interaction and prior material. "
-        "Read across the eight vitality dimensions; report what is legible; name what cannot be seen. "
-        "Name where the primary reading would compound the reader's condition. "
-        "No scores, no metrics, no wellness grade. Habits may appear as evidence, not as the whole file. "
-        "Preserve prior still-true observations; mark stale ones clearly."
+        "Identify new behavioral patterns and preferences. "
+        "Add new bullets or modify existing ones. Log habits, not project facts."
     ),
     FOOTPRINT_SLOT: (
         "Propose which of the eight vitality dimensions this project actually touches. "
@@ -4543,7 +4540,7 @@ def shadow_update_instructions(target, loaded_metadata, current_state, is_distri
                 "Append new findings under ## Compact-Context Analysis. "
                 "Do not modify ## Full-Context Analysis.\n"
             )
-    elif target in ("SI_Observed_Profile", FOOTPRINT_SLOT):
+    elif target == FOOTPRINT_SLOT:
         reflx = (current_state.get("KR_reflx") or "").strip()
         if reflx:
             extra += format_kernel_block("KR_reflx", reflx)
@@ -5340,7 +5337,7 @@ def run_shadow_dispatcher(history_list, current_state, loaded_metadata, domain_c
     # 1. Exclude SI_Identity (System Brain).
     # 2. Exclude SI_User_Profile (User's Manual Bio - READ ONLY for Shadow).
     # 3. Exclude KR_* vitality kernels (user-edited shape — READ ONLY for Shadow).
-    # 4. Allow SI_Observed_Profile + MC_Dimensional_Footprint (reflexive outputs).
+    # 4. Allow SI_Observed_Profile (habits/preferences) + MC_Dimensional_Footprint (project reading).
     # --- CRITICAL FIX: Shadow's targets are strictly limited to metacognitive slots ---
     METAPROPOSAL_TARGETS = [
         "MI_Project_Status",
@@ -5392,7 +5389,7 @@ def run_shadow_dispatcher(history_list, current_state, loaded_metadata, domain_c
             "1. AI-MANAGED USER FILES: Include one when this interaction adds or revises material that belongs in that file, using its name and description. The user does not have to say the filename. Do NOT include a file just because it exists or the topic is only loosely related. NEVER invent a filename. Only names from the list above are allowed.\n"
             "2. IF WORKFLOW CHANGE -> [MI_Project_Status]\n"
             "3. IF IMMEDIATE FOCUS/NEXT STEPS/QUESTIONS -> [MC_Focus]\n"
-            "4. IF READER STATE / HABIT / CONDITION LEGIBLE FROM THE TURN -> [SI_Observed_Profile]\n"
+            "4. IF USER PREFERENCE/HABIT -> [SI_Observed_Profile] (e.g. 'User hates prose summaries')\n"
             "5. IF THE PROJECT'S DIMENSIONAL FOOTPRINT SHOULD BE REVISED -> [MC_Dimensional_Footprint]\n"
             "6. IF LOGIC GAP -> [MC_Blindspots] (What are we ignoring?)\n"
             "7. IF UNSTATED PREMISE -> [MC_Assumptions] (What are we taking for granted?)\n"
