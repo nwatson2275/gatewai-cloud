@@ -1868,7 +1868,8 @@ def render_staging_area():
                 config_keys = [
                     "chat_engine_set", "ingest_engine_set", "harvest_engine_set",
                     "shadow_engine_set", "transcribe_engine_set", "selected_lens_name",
-                    "temp_val", "top_p_val", "memory_depth_val", "compaction_threshold",
+                    "temp_val", "top_p_val", "memory_depth_val", "harvest_batch_size_val",
+                    "compaction_threshold",
                     "last_harvest_message_index", "review_mode_active", "auto_shadow_active",
                 ]
                 for key in config_keys:
@@ -2275,6 +2276,7 @@ ENGINE_ROOM_FIELDS = (
     ("temp_val", "temperature"),
     ("top_p_val", "top_p"),
     ("memory_depth_val", "memory_depth"),
+    ("harvest_batch_size_val", "harvest_batch_size"),
     ("compaction_threshold", "compaction_threshold"),
     ("review_mode_active", "review_mode_active"),
     ("auto_shadow_active", "auto_shadow_active"),
@@ -3379,6 +3381,7 @@ def save_project_state(state, name, silent=False):
                 "temperature": saved_config_value("temp_val", "temperature", 0.7),
                 "top_p": saved_config_value("top_p_val", "top_p", 0.9),
                 "memory_depth": saved_config_value("memory_depth_val", "memory_depth", 3),
+                "harvest_batch_size": saved_config_value("harvest_batch_size_val", "harvest_batch_size", 15),
                 "compaction_threshold": saved_config_value("compaction_threshold", "compaction_threshold", 50000),
                 "last_harvest_message_index": saved_config_value("last_harvest_message_index", "last_harvest_message_index", 0),
                 "review_mode_active": saved_config_value("review_mode_active", "review_mode_active", True),
@@ -5424,6 +5427,7 @@ if st.session_state.loaded_project != st.session_state.active_project:
         st.session_state.temp_val = cfg.get("temperature", 0.7)
         st.session_state.top_p_val = cfg.get("top_p", 0.9)
         st.session_state.memory_depth_val = cfg.get("memory_depth", 3)
+        st.session_state.harvest_batch_size_val = int(cfg.get("harvest_batch_size", 15) or 15)
         st.session_state.compaction_threshold = cfg.get("compaction_threshold", 50000)
         st.session_state.last_harvest_message_index = int(cfg.get("last_harvest_message_index", 0) or 0)
         st.session_state.review_mode_active = cfg.get("review_mode_active", True)
@@ -6229,16 +6233,30 @@ with st.sidebar:
         # --- SMART CADENCE INDICATOR ---
         last_harvest_idx = st.session_state.get('last_harvest_message_index', 0)
         current_msg_count = len(st.session_state.messages)
-        unharvested_count = current_msg_count - last_harvest_idx
+        unharvested_count = max(0, current_msg_count - last_harvest_idx)
         context_depth_turns = st.session_state.get('memory_depth_val', 3)
         context_depth_msgs = context_depth_turns * 2 # 1 turn = 1 user + 1 model message
+        harvest_batch_size = int(st.session_state.get('harvest_batch_size_val', 15) or 15)
+        harvest_batch_size = max(1, min(100, harvest_batch_size))
+        next_batch = min(harvest_batch_size, unharvested_count)
 
         if unharvested_count > context_depth_msgs * 2:
-            st.error(f"🚨 {unharvested_count} msgs un-harvested. Core memory is significantly out of sync.")
+            st.error(
+                f"🚨 {unharvested_count} msgs un-harvested. Core memory is significantly out of sync. "
+                f"Next Harvest will process {next_batch} (batch size {harvest_batch_size})."
+            )
         elif unharvested_count > context_depth_msgs:
-            st.warning(f"⚠️ {unharvested_count} msgs un-harvested. Exceeds context depth of {context_depth_msgs}. Harvest recommended.")
+            st.warning(
+                f"⚠️ {unharvested_count} msgs un-harvested. Exceeds context depth of {context_depth_msgs}. "
+                f"Next Harvest will process {next_batch} (batch size {harvest_batch_size})."
+            )
+        elif unharvested_count > 0:
+            st.caption(
+                f"{unharvested_count} new msgs waiting. "
+                f"Next Harvest will process {next_batch} (batch size {harvest_batch_size})."
+            )
         else:
-            st.caption(f"Harvest is up to date. ({unharvested_count} new msgs)")
+            st.caption("Harvest is up to date. (0 new msgs)")
 
         st.markdown('<div class="section-header">Active Operations</div>', unsafe_allow_html=True) # Ensure this header is present
         col_act1, col_act2, col_act3 = st.columns(3) # NEW: 3 columns for buttons
@@ -6269,7 +6287,10 @@ with st.sidebar:
                         "skipped_mismatch": [],
                     }
                     last_harvest_idx = st.session_state.get('last_harvest_message_index', 0)
-                    messages_to_process = st.session_state.messages[last_harvest_idx:]
+                    harvest_batch_size = int(st.session_state.get('harvest_batch_size_val', 15) or 15)
+                    harvest_batch_size = max(1, min(100, harvest_batch_size))
+                    unharvested = st.session_state.messages[last_harvest_idx:]
+                    messages_to_process = unharvested[:harvest_batch_size]
 
                     # --- NEW: Check for pending MI_Master_Record proposal ---
                     #if "pending_updates" in st.session_state:
@@ -6621,16 +6642,28 @@ with st.sidebar:
                             commit_slot_text(slot_name, proposal_content, replaced_text=current_val_for_audit)
 
                     harvest_errors = st.session_state.get("harvest_errors") or []
-                    # A finished harvest has already read these messages. Move the
-                    # pointer to the end so the next run only sees newer chat.
+                    # A finished harvest has already read this batch. Advance by
+                    # the number harvested so remaining backlog waits for the next run.
                     # A crash before this point leaves the old pointer alone.
-                    st.session_state.last_harvest_message_index = len(st.session_state.messages)
+                    harvested_count = len(messages_to_process)
+                    new_pointer = last_harvest_idx + harvested_count
+                    st.session_state.last_harvest_message_index = new_pointer
+                    remaining = max(0, len(st.session_state.messages) - new_pointer)
                     if current_harvest_proposals:
-                        index_reason = "advanced to the latest message after staging updates"
+                        index_reason = (
+                            f"advanced by {harvested_count} message(s) after staging updates"
+                            + (f"; {remaining} still un-harvested" if remaining else "")
+                        )
                     elif harvest_errors:
-                        index_reason = "advanced to the latest message; some chunks need a look in Harvest details"
+                        index_reason = (
+                            f"advanced by {harvested_count} message(s); some chunks need a look in Harvest details"
+                            + (f"; {remaining} still un-harvested" if remaining else "")
+                        )
                     else:
-                        index_reason = "advanced to the latest message"
+                        index_reason = (
+                            f"advanced by {harvested_count} message(s)"
+                            + (f"; {remaining} still un-harvested" if remaining else "")
+                        )
                     advance_index = True
 
                     st.session_state.harvest_result = {
@@ -6657,7 +6690,8 @@ with st.sidebar:
                                 save_state_dict[user_key] = st.session_state.get(user_key, '')
                     save_state_dict["messages"] = st.session_state.messages
                     config_keys = ["chat_engine_set", "ingest_engine_set", "harvest_engine_set", "shadow_engine_set", "transcribe_engine_set",
-                                "selected_lens_name", "temp_val", "top_p_val", "memory_depth_val", "compaction_threshold",
+                                "selected_lens_name", "temp_val", "top_p_val", "memory_depth_val", "harvest_batch_size_val",
+                                "compaction_threshold",
                                 "last_harvest_message_index", "review_mode_active", "auto_shadow_active"]
                     for key in config_keys:
                         save_state_dict[key] = st.session_state.get(key)
@@ -6984,6 +7018,7 @@ with st.sidebar:
             save_state_dict["temp_val"] = st.session_state.get('temp_val', 0.7)
             save_state_dict["top_p_val"] = st.session_state.get('top_p_val', 0.9)
             save_state_dict["memory_depth_val"] = st.session_state.get('memory_depth_val', 3) # <--- ADD THIS LINE
+            save_state_dict["harvest_batch_size_val"] = st.session_state.get('harvest_batch_size_val', 15)
             save_state_dict["compaction_threshold"] = st.session_state.get('compaction_threshold', 50000)
             save_state_dict["last_harvest_message_index"] = st.session_state.get('last_harvest_message_index', 0) # <--- ADD THIS LINE
             save_state_dict["review_mode_active"] = st.session_state.get('review_mode_active', True) # <--- ADD THIS LINE
@@ -7182,7 +7217,8 @@ with st.sidebar:
                         save_state_dict[user_key] = st.session_state.get(user_key, '')
             save_state_dict["messages"] = st.session_state.messages
             config_keys = ["chat_engine_set", "ingest_engine_set", "harvest_engine_set", "shadow_engine_set", "transcribe_engine_set",
-                           "selected_lens_name", "temp_val", "top_p_val", "memory_depth_val", "compaction_threshold","last_harvest_message_index", "review_mode_active", "auto_shadow_active"] # ADD THIS KEY
+                           "selected_lens_name", "temp_val", "top_p_val", "memory_depth_val", "harvest_batch_size_val",
+                           "compaction_threshold","last_harvest_message_index", "review_mode_active", "auto_shadow_active"] # ADD THIS KEY
             for key in config_keys:
                 save_state_dict[key] = st.session_state.get(key) # Ensure it's pulled from session_state
 
@@ -7526,6 +7562,17 @@ with st.sidebar:
             help="When MI_Master_Record exceeds this size after a Harvest, the Compaction Protocol will trigger."
         )
         st.session_state.compaction_threshold = compaction_threshold
+
+        harvest_batch_key = bind_number("harvest_batch_size_val", 1, 100, 15, as_int=True)
+        harvest_batch_size = st.number_input(
+            "Harvest batch size (messages)",
+            min_value=1,
+            max_value=100,
+            step=1,
+            key=harvest_batch_key,
+            help="Max chat messages processed in one Harvest. The pointer advances by this many so large backlogs can be cleared across successive Harvests.",
+        )
+        st.session_state.harvest_batch_size_val = int(harvest_batch_size)
 
         depth_key = bind_number("memory_depth_val", 1, 10, 3, as_int=True)
         memory_depth = st.slider("Context Depth (Turns)", 1, 10, key=depth_key)
@@ -8698,6 +8745,7 @@ if prompt:
                         "chat_engine_set", "ingest_engine_set", "harvest_engine_set",
                         "shadow_engine_set", "transcribe_engine_set",
                         "selected_lens_name", "temp_val", "top_p_val", "memory_depth_val",
+                        "harvest_batch_size_val",
                         "compaction_threshold", "last_harvest_message_index",
                         "review_mode_active", "auto_shadow_active",
                     ]
