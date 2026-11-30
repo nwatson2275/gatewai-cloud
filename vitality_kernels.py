@@ -52,6 +52,8 @@ A reading names four things. If you cannot name all four from the workspace, say
 
 **The falsifier.** What would have to be true for this reading to be wrong? If you cannot name one, the reading is a verdict in disguise.
 
+The artifact is a reading of the world, not of its author. Reading the author from the artifact is a weaker reading and a different instrument's job — the author is not in the workspace, only the artifact is.
+
 Produce the reading. Do not recommend. The recommendation is the settlement, and the settlement belongs to the party who bears the cost.
 """.strip()
 
@@ -99,7 +101,7 @@ DEFAULT_PORTFOLIO_SEED = f"""# Portfolio reading of the user
 
 **Last Harvest update:** (never)
 
-Whole-workspace reading across eight vitality dimensions. Updated by Harvest from the project portfolio. Respond — do not delete without a reason. Name what cannot be seen. Every observation needs (as of YYYY-MM-DD) and sits in a freshness bucket.
+Whole-workspace reading across eight vitality dimensions. Updated by Harvest from the project portfolio. Respond — do not delete without a reason. Name what cannot be seen. Every observation needs (as of YYYY-MM-DD; source: conversation|response|deliverable) and sits in a freshness bucket.
 
 ## Metabolic
 
@@ -136,6 +138,10 @@ Whole-workspace reading across eight vitality dimensions. Updated by Harvest fro
 ## Cannot see
 
 (name dimensions / evidence the portfolio does not supply)
+
+## Separation
+
+(honest limit of this pass — how much was conversation-derived vs tool/deliverable-shaped; flag if mostly model output)
 
 ## Reading log
 """.strip()

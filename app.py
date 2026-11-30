@@ -4171,11 +4171,23 @@ def collect_portfolio_context(per_project_limit=900, observed_limit=2500, total_
     return clip_for_harvest("\n\n".join(parts), total_limit)
 
 def stamp_portfolio_reading(text, when=None):
-    """Machine-stamp Last Harvest update + append-only Reading log (once per Harvest)."""
+    """Machine-stamp Last Harvest update + append-only Reading log (once per Harvest).
+
+    If the model left a PROVENANCE: line, fold it into the log entry and strip it
+    from the body so next runs can see conversation- vs deliverable-derived passes.
+    """
     when = when or datetime.now()
     stamp = when.strftime("%Y-%m-%d %H:%M:%S")
-    log_line = f"- {stamp} — Harvest update"
     body = str(text or "").replace("\r\n", "\n").strip()
+    provenance = "mixed"
+    prov_match = re.search(
+        r"(?im)^PROVENANCE:\s*(conversation|response|mixed|deliverable-heavy)\s*$",
+        body,
+    )
+    if prov_match:
+        provenance = prov_match.group(1).lower()
+        body = (body[: prov_match.start()] + body[prov_match.end() :]).strip()
+    log_line = f"- {stamp} — Harvest update [{provenance}]"
     # Drop prior machine header lines (including seed "(never)").
     body = re.sub(
         r"(?im)^\*\*Last Harvest update:\*\*.*$(\n)?",
@@ -4187,7 +4199,7 @@ def stamp_portfolio_reading(text, when=None):
     if log_match:
         before = body[: log_match.end()].rstrip()
         after = body[log_match.end() :].lstrip("\n")
-        # If the latest log line is already this stamp, keep as-is.
+        # If the latest log line is already this stamp+provenance, keep as-is.
         existing_lines = [ln.strip() for ln in after.splitlines() if ln.strip()]
         if existing_lines and existing_lines[0] == log_line:
             rest = after
@@ -4358,12 +4370,21 @@ HARVEST_SLOT_CHARTERS = {
     PORTFOLIO_SLOT: (
         "Reading of the USER across eight vitality dimensions, grounded in the whole project portfolio. "
         "Report what is legible; name what cannot be seen. No scores, no wellness grade, not a project "
-        "footprint, not a chat recap. Ground dimensions in the portfolio bundle first; use the chat "
-        "segment only as a new signal. "
+        "footprint, not a chat recap. "
+        "MESH SEPARATION (in order): "
+        "(1) Read the conversation, not the deliverables — user messages, corrections, refusals, "
+        "pushbacks are the user's contribution; model outputs and polished deliverables are "
+        "co-produced evidence of the collaboration, not of the user alone. Prefer conversation for state. "
+        "(2) Weight responses to prior SI_Portfolio_Reading (and respond/suppress notes) most heavily — "
+        "that coupling is tighter than drafts or prose. "
+        "(3) Rewrite ## Separation each pass: how much was conversation-derived vs tool/deliverable-shaped; "
+        "flag a reading derived mostly from model output as weak. "
+        "Include one line PROVENANCE: conversation|response|mixed|deliverable-heavy (system folds it into the log). "
+        "Every observation needs '(as of YYYY-MM-DD; source: conversation|response|deliverable)'. "
         "Structure: under each dimension use freshness buckets "
         "'### Within 1 week' (0–7d), '### 1–4 weeks' (8–28d), '### 1–6 months' (29–180d), "
         "'### 6 months or older' (>180d) relative to HARVEST_DATE. "
-        "Every observation needs '(as of YYYY-MM-DD)'. Rebucket dated lines whose age band changed. "
+        "Rebucket dated lines whose age band changed. "
         "New signals from this run go under Within 1 week with today's date. "
         "Still-true older material keeps its as-of date and moves band if needed; mark contradicted "
         "material '(stale as of YYYY-MM-DD)' or move under Cannot see if no longer grounded. "
@@ -6783,6 +6804,12 @@ with st.sidebar:
                                         harvest_date = datetime.now().strftime("%Y-%m-%d")
                                         extra += (
                                             f"HARVEST_DATE: {harvest_date}\n"
+                                            "MESH SEPARATION GUARDS:\n"
+                                            "1. Prefer conversation (user messages, corrections, refusals, pushbacks) "
+                                            "over deliverables (drafts, outlines, model-shaped artifacts) for user state.\n"
+                                            "2. Weight user responses to prior SI_Portfolio_Reading / respond-suppress notes heaviest.\n"
+                                            "3. Rewrite ## Separation; include PROVENANCE: conversation|response|mixed|deliverable-heavy.\n"
+                                            "Tag every observation (as of YYYY-MM-DD; source: conversation|response|deliverable).\n"
                                             "FRESHNESS BUCKETS (relative to HARVEST_DATE):\n"
                                             "- Within 1 week: 0–7 days\n"
                                             "- 1–4 weeks: 8–28 days\n"
@@ -6797,7 +6824,8 @@ with st.sidebar:
                                         notes = suppressions.get(PORTFOLIO_SLOT) or []
                                         if notes:
                                             extra += (
-                                                "SUPPRESSION / RESPONSE HISTORY (name patterns if they recur):\n"
+                                                "SUPPRESSION / RESPONSE HISTORY "
+                                                "(weight these heavily — user reading the tool's reading):\n"
                                                 + "\n".join(f"- {n}" for n in notes[-8:])
                                                 + "\n"
                                             )
