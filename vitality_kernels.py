@@ -14,6 +14,9 @@ FOOTPRINT_SLOT = "MC_Dimensional_Footprint"
 # Global Harvest-updated reading of the user from the whole project portfolio.
 PORTFOLIO_SLOT = "SI_Portfolio_Reading"
 
+# Project sticky instructions for how Shadow proposes updates (user-edited; Shadow never writes).
+SHADOW_NOTES_SLOT = "MC_Shadow_Notes"
+
 # Reflexive *outputs* that use respond-not-delete staging (not the KR_* texts).
 # SI_Observed_Profile stays a normal preference/habit file (Approve/Reject).
 READING_OUTPUT_SLOTS = (FOOTPRINT_SLOT, PORTFOLIO_SLOT)
@@ -24,6 +27,7 @@ KERNEL_SLOT_FILES = {
     "kr_boundary.txt": "KR_boundary",
     "dimensional_footprint.txt": "MC_Dimensional_Footprint",
     "portfolio_reading.txt": "SI_Portfolio_Reading",
+    "shadow_notes.txt": "MC_Shadow_Notes",
 }
 
 KERNEL_DESCRIPTIONS = {
@@ -38,7 +42,22 @@ KERNEL_DESCRIPTIONS = {
         "Harvest-updated reading of the user across eight vitality dimensions, "
         "grounded in the whole project portfolio. Respond with a reason — do not delete without one."
     ),
+    "MC_Shadow_Notes": (
+        "Sticky instructions for how Shadow proposes changes in this project. "
+        "User-edited; Shadow reads them and never writes this slot."
+    ),
 }
+
+DEFAULT_SHADOW_NOTES_SEED = """# Shadow sticky notes
+
+Standing instructions for how Shadow proposes updates in this project.
+Edit freely. Shadow reads this; it does not write here.
+
+Examples:
+- Prefer short bullets over prose
+- Never invent Frontier risks not raised in the turn
+- Keep Focus to next steps only
+""".strip()
 
 DEFAULT_KR_DIAG = """This workspace holds a discipline. The discipline produces readings, not verdicts.
 

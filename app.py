@@ -40,6 +40,7 @@ from vitality_kernels import (
     KERNEL_SLOTS,
     FOOTPRINT_SLOT,
     PORTFOLIO_SLOT,
+    SHADOW_NOTES_SLOT,
     READING_OUTPUT_SLOTS,
     KERNEL_SLOT_FILES,
     KERNEL_DESCRIPTIONS,
@@ -1323,6 +1324,7 @@ CORE_SCHEMA = {
     "blindspots.txt": "MC_Blindspots",
     "focus.txt": "MC_Focus", # <--- ADD THIS NEW LINE
     "dimensional_footprint.txt": FOOTPRINT_SLOT,
+    "shadow_notes.txt": SHADOW_NOTES_SLOT,
     # SI (System Identity)
     "identity.txt": "SI_Identity",              # <-- SYSTEM BRAIN (Always Active)
     "profile.txt": "SI_User_Profile",          # <-- CONSCIOUS (User Edits this)
@@ -1342,7 +1344,7 @@ GLOBAL_CORE = list(TRANSFER_GLOBAL_CORE)
 # SI_Identity + KR_* seeds run before the password gate.
 # --- END NEW GLOBAL DEFINITION ---
 SHADOW_READONLY_SLOTS = frozenset(
-    {"SI_Identity", "SI_User_Profile", *KERNEL_SLOTS}
+    {"SI_Identity", "SI_User_Profile", SHADOW_NOTES_SLOT, *KERNEL_SLOTS}
 )
 
 def normalize_folder_name(folder):
@@ -4551,8 +4553,20 @@ def shadow_copies_other_slot(target, proposed, get_text):
 def shadow_update_instructions(target, loaded_metadata, current_state, is_distributed):
     """One slot per call. Write the update — do not decline it."""
     extra = ""
+    sticky = (current_state.get("MI_Sticky_Notes") or "").strip()
+    if sticky:
+        extra += (
+            "--- MI_Sticky_Notes (project sticky notes; honor when relevant) ---\n"
+            f"{clip_for_harvest(sticky, 2500)}\n"
+        )
+    shadow_notes = (current_state.get(SHADOW_NOTES_SLOT) or "").strip()
+    if shadow_notes:
+        extra += (
+            "--- MC_Shadow_Notes (Shadow-only standing instructions for how to propose; obey these) ---\n"
+            f"{clip_for_harvest(shadow_notes, 3500)}\n"
+        )
     if target == "MC_Frontier":
-        extra = (
+        extra += (
             "FRONTIER FORMAT REFERENCE:\n"
             f"{clip_for_harvest(current_state.get('SI_Reference_Frontier', ''), 2500)}\n"
         )
@@ -4574,7 +4588,7 @@ def shadow_update_instructions(target, loaded_metadata, current_state, is_distri
                 + "\n"
             )
     elif target in loaded_metadata and loaded_metadata[target].get("slot_type") == "user":
-        extra = (
+        extra += (
             f"Integrate new details from THIS interaction into '{target}'. "
             "Return the COMPLETE current file with those additions.\n"
         )
@@ -5399,11 +5413,25 @@ def run_shadow_dispatcher(history_list, current_state, loaded_metadata, domain_c
         shadow_client = get_llm_client(engine_name, api_key=api_key)
 
         # 3. Triage (THE OMNI-ROUTER)
+        sticky_block = ""
+        sticky_notes = (current_state.get("MI_Sticky_Notes") or "").strip()
+        if sticky_notes:
+            sticky_block += (
+                "--- MI_Sticky_Notes (project sticky notes; honor when relevant) ---\n"
+                f"{clip_for_harvest(sticky_notes, 1500)}\n\n"
+            )
+        shadow_notes_triage = (current_state.get(SHADOW_NOTES_SLOT) or "").strip()
+        if shadow_notes_triage:
+            sticky_block += (
+                "--- MC_Shadow_Notes (Shadow-only proposal instructions) ---\n"
+                f"{clip_for_harvest(shadow_notes_triage, 2000)}\n\n"
+            )
         triage_prompt = (
             f"You are the Data Router. Your domain lens is: {domain_context}\n\n"
             "Map the interaction to the correct Memory Slots.\n\n"
             f"--- SYSTEM SLOTS ---\n{json.dumps([k for k in valid_targets if k in METAPROPOSAL_TARGETS], indent=2)}\n\n"
             f"--- AI-MANAGED USER FILES ---\n{user_target_block}\n\n"
+            f"{sticky_block}"
             f"--- INTERACTION ---\n{clean_history}\n"
             "-----------------------\n"
             "ROUTING LOGIC (Scan for IMPLICIT data):\n"
@@ -5419,7 +5447,7 @@ def run_shadow_dispatcher(history_list, current_state, loaded_metadata, domain_c
             "- MULTI-SLOT OK: If an event touches several files, list them.\n"
             "- Next steps and immediate questions go to MC_Focus, not MC_Frontier.\n"
             "- Strategic risks and long-open unknowns go to MC_Frontier, not MC_Focus.\n"
-            "- NEVER route to KR_diag, KR_reflx, KR_boundary, SI_Identity, or SI_User_Profile.\n"
+            "- NEVER route to KR_diag, KR_reflx, KR_boundary, MC_Shadow_Notes, MI_Sticky_Notes, SI_Identity, or SI_User_Profile.\n"
             "- FORMAT: OUTPUT ONLY A JSON LIST.\n"
             "DECISION (Example: [\"MI_Project_Status\", \"MC_Focus\", \"MC_Blindspots\"]):"
         )
@@ -8956,6 +8984,9 @@ if prompt:
                         memory_block += f"\n--- Portfolio reading of the user ---\n{val}\n\n"
                     elif slot_name == FOOTPRINT_SLOT:
                         memory_block += f"\n--- Project dimensional footprint ---\n{val}\n\n"
+                    elif slot_name == SHADOW_NOTES_SLOT:
+                        # Shadow-only instructions — keep out of chat material.
+                        continue
                     else:
                         memory_block += f"\n{val}\n\n"
                     desc = KERNEL_DESCRIPTIONS.get(slot_name, "System Source of Truth")
