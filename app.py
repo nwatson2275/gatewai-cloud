@@ -285,11 +285,7 @@ def _write_messages_history_file(messages, project_name=None):
     hist_path = os.path.join(BASE_PROJECT_DIR, project_name, "history.json")
     try:
         os.makedirs(os.path.dirname(hist_path), exist_ok=True)
-        payload = [
-            {"role": m.get("role"), "content": m.get("content")}
-            for m in (messages or [])
-            if isinstance(m, dict)
-        ]
+        payload = serialize_chat_messages(messages)
         with open(hist_path, "w", encoding="utf-8") as hist_file:
             json.dump(payload, hist_file, indent=4)
             hist_file.flush()
@@ -1290,6 +1286,72 @@ def get_existing_user_folders(metadata):
     return sorted(folders, key=str.lower)
 
 CHAT_VISIBLE_STEP = 30
+
+def now_message_timestamp():
+    """Wall-clock stamp for a chat turn (local time, second precision)."""
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+def today_calendar_date():
+    return datetime.now().strftime("%Y-%m-%d")
+
+def make_chat_message(role, content, timestamp=None):
+    """Build a history message. Timestamp is always stored for new turns."""
+    return {
+        "role": role,
+        "content": content,
+        "timestamp": timestamp or now_message_timestamp(),
+    }
+
+def serialize_chat_messages(messages):
+    """Persist role/content/timestamp; tolerate legacy undated messages."""
+    out = []
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        row = {"role": m.get("role"), "content": m.get("content")}
+        ts = m.get("timestamp")
+        if ts:
+            row["timestamp"] = ts
+        out.append(row)
+    return out
+
+def message_timestamp_label(msg):
+    """Return YYYY-MM-DD HH:MM:SS, YYYY-MM-DD, or empty for undated legacy rows."""
+    if not isinstance(msg, dict):
+        return ""
+    ts = str(msg.get("timestamp") or "").strip()
+    if not ts:
+        return ""
+    # Accept full stamp or date-only
+    if re.match(r"^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?$", ts):
+        return ts.replace("T", " ")
+    return ""
+
+def format_history_line_for_ai(msg, role_label=None):
+    """Single history line with authoritative date when available."""
+    role = role_label or str((msg or {}).get("role") or "user").upper()
+    content = (msg or {}).get("content", "")
+    ts = message_timestamp_label(msg)
+    if ts:
+        return f"[{role} | {ts}]: {content}"
+    return f"[{role} | undated]: {content}"
+
+def temporal_grounding_block():
+    """Inject wall-clock context so the model does not invent years/buckets."""
+    today = today_calendar_date()
+    return (
+        "--- TEMPORAL GROUNDING ---\n"
+        f"Today's date is {today}.\n"
+        "Chat turns may be labeled `[ROLE | YYYY-MM-DD HH:MM:SS]` or `[ROLE | undated]`.\n"
+        "Rules:\n"
+        "1. Treat message timestamps as the ONLY authoritative event dates.\n"
+        "2. Never invent, guess, or backdate a year. Do not default to 2024 or any other year.\n"
+        "3. If a turn is `undated`, do not assign a calendar date to it.\n"
+        "4. When grouping by recency (e.g. Within 1 week / 1–4 weeks / older), compute age from "
+        f"Today's date ({today}) and each event's timestamp. Events sharing the same calendar date "
+        "MUST go in the same bucket.\n"
+        "5. When writing `as of YYYY-MM-DD`, copy the event's timestamp date exactly.\n"
+    )
 
 def render_project_chat(height, earlier_key):
     """Draw the latest stretch of chat. The full history stays in memory."""
@@ -3332,9 +3394,9 @@ def save_project_state(state, name, silent=False):
     view_path = os.path.join(proj_dir, "view_state.json")
     config_path = os.path.join(proj_dir, "config.json")
     try:
-        # 1. Save Chat History
+        # 1. Save Chat History (preserve timestamps when present)
         with open(hist_path, "w", encoding="utf-8") as f:
-            json.dump([{"role": m["role"], "content": m["content"]} for m in state["messages"]], f, indent=4)
+            json.dump(serialize_chat_messages(state["messages"]), f, indent=4)
 
         # 2. Save View State (The Persistence Fix)
         if "loaded_slots_metadata" in state:
@@ -5073,7 +5135,7 @@ def run_shadow_dispatcher(history_list, current_state, loaded_metadata, domain_c
     if isinstance(history_list, list):
         for msg in history_list:
             if "**🕵️ SHADOW LOGS**" not in msg['content']:
-                clean_history += f"[{msg['role'].upper()}]: {msg['content']}\n\n"
+                clean_history += format_history_line_for_ai(msg) + "\n\n"
     else: clean_history = str(history_list)
 
     try:
@@ -5082,6 +5144,7 @@ def run_shadow_dispatcher(history_list, current_state, loaded_metadata, domain_c
         # 3. Triage (THE OMNI-ROUTER)
         triage_prompt = (
             f"You are the Data Router. Your domain lens is: {domain_context}\n\n"
+            f"{temporal_grounding_block()}\n"
             "Map the interaction to the correct Memory Slots.\n\n"
             f"--- SYSTEM SLOTS ---\n{json.dumps([k for k in valid_targets if k in METAPROPOSAL_TARGETS], indent=2)}\n\n"
             f"--- AI-MANAGED USER FILES ---\n{user_target_block}\n\n"
@@ -5168,10 +5231,12 @@ def run_shadow_dispatcher(history_list, current_state, loaded_metadata, domain_c
                 interaction = clean_history
             p = (
             f"--- JOB: UPDATE {target} ---\n"
+            f"{temporal_grounding_block()}\n"
             f"{instr}\n\n"
             f"INTERACTION:\n{interaction}\n\n"
             f"CURRENT CONTENT ({target}):\n{current_content}\n"
             "-----------------------\n"
+            "Follow TEMPORAL GROUNDING for any dates, recency buckets, or 'as of' labels.\n"
             "OUTPUT CONTENT BELOW THIS LINE:\n"
             )
             #print(f"\nDEBUG SHADOW AI_MANAGED: Full prompt being sent to model for '{target}':\n{p[:1000]}...\n") # Print first 1000 chars of the prompt
@@ -5608,7 +5673,7 @@ if submitted is not None:
                 and st.session_state.messages[-1].get("role") == "user"
                 and st.session_state.messages[-1].get("content") == typed
             ):
-                st.session_state.messages.append({"role": "user", "content": typed})
+                st.session_state.messages.append(make_chat_message("user", typed))
             # Remount once before the long model call — calling the API in the
             # same paint as Submit stacked a pale double shell on mobile.
             st.session_state._run_model_after_remount = True
@@ -6321,7 +6386,10 @@ with st.sidebar:
                         st.rerun()
 
                     text_list_for_chunking = [
-                        f"{'User' if m['role'] == 'user' else 'Model'}: {m['content']}"
+                        format_history_line_for_ai(
+                            m,
+                            role_label="User" if m.get("role") == "user" else "Model",
+                        )
                         for m in messages_to_process
                     ]
 
@@ -6376,6 +6444,8 @@ with st.sidebar:
                             DO NOT PUT THESE IN THIS FILE:
                             {harvest_other_charters(slot)}
 
+                            {temporal_grounding_block()}
+
                             --- GATEWAI SYSTEM IDENTITY (excerpts) ---
                             {si_identity_content}
                             --- DOMAIN LENS ({st.session_state.selected_lens_name}) ---
@@ -6394,6 +6464,7 @@ with st.sidebar:
                             - Keep this slot's existing structure and purpose. Integrate only facts that belong here.
                             - If the segment has nothing for this slot, return {{}}.
                             - Do not copy another slot's content into this file.
+                            - Follow TEMPORAL GROUNDING for any dates, recency buckets, or 'as of' labels.
                             - Escape quotes as \\", backslashes as \\\\, newlines as \\n.
                             FORMAT: JSON ONLY.
                             """
@@ -6418,6 +6489,8 @@ with st.sidebar:
                             DO NOT PUT THESE IN THIS FILE:
                             {harvest_other_charters('MI_Master_Record')}
 
+                            {temporal_grounding_block()}
+
                             --- GATEWAI SYSTEM IDENTITY (excerpts) ---
                             {si_identity_content}
 
@@ -6433,6 +6506,7 @@ with st.sidebar:
                             - Return JSON: {{"MI_Master_Record": "<complete updated file>"}} or {{}}.
                             - The value MUST be the entire Master Record with existing structure preserved and new facts integrated in the right sections.
                             - Do not include other slots. Do not copy Focus, Profile, or Frontier into this file.
+                            - Follow TEMPORAL GROUNDING for any dates, recency buckets, or 'as of' labels.
                             - If unchanged, return {{}}.
                             - Escape quotes as \\", backslashes as \\\\, newlines as \\n.
                             FORMAT: JSON ONLY.
@@ -6489,6 +6563,8 @@ with st.sidebar:
                             FILE PURPOSES:
                             {dtn_purposes}
 
+                            {temporal_grounding_block()}
+
                             --- GATEWAI SYSTEM IDENTITY (excerpts) ---
                             {si_identity_content}
 
@@ -6502,6 +6578,7 @@ with st.sidebar:
                             - JSON object only. Allowed keys: {", ".join(active_dtn_user_files.keys())}.
                             - Each value is the FULL updated file. Omit unchanged keys.
                             - Do not copy core memory slots into these files.
+                            - Follow TEMPORAL GROUNDING for any dates, recency buckets, or 'as of' labels.
                             - If nothing changed, return {{}}.
                             FORMAT: JSON ONLY.
                             """
@@ -6775,7 +6852,9 @@ with st.sidebar:
                         p = f"""[SYSTEM JOB: LATERAL THINKING]\nCONTEXT: {st.session_state.get('MI_Master_Record','')}\nINSTRUCTIONS: Find unrelated facts and force a collision. Propose a high-potential, high-uncertainty idea."""
                         resp = spark_client.models.generate_content(model=c_eng,contents =p,config={"temperature": temp_val if 'temp_val' in locals() else 0.7, "top_p": top_p_val if 'top_p_val' in locals() else 0.9})
     #                    resp = spark_model.generate_content(p)
-                        st.session_state.messages.append({"role": "model", "content": f"⚡ **SPARK:**\n{resp.text}"})
+                        st.session_state.messages.append(
+                            make_chat_message("model", f"⚡ **SPARK:**\n{resp.text}")
+                        )
                         st.rerun()
                 except Exception as e: st.error(f"Spark Error: {e}")
                 
@@ -8540,7 +8619,7 @@ if prompt:
             # Do NOT draw into chat_container here — history already rendered above.
             # Extra st.chat_message calls create the mobile "dual dialog" until restart.
             if not st.session_state.ai_response_generated_for_current_turn:
-                st.session_state.messages.append({"role": "user", "content": prompt})
+                st.session_state.messages.append(make_chat_message("user", prompt))
         st.session_state.req_count += 1
 
         mem_depth = st.session_state.get('memory_depth_val', 3)
@@ -8612,6 +8691,7 @@ if prompt:
 
             sys_instr = (
                 f"--- DOMAIN LENS ({st.session_state.selected_lens_name}) ---\n{st.session_state.domain_content}\n\n"
+                f"{temporal_grounding_block()}\n"
                 f"{manifest_table}\n"
                 f"\n{memory_block}\n"
                 f"--- DATA STREAM ---\n{injected_data}\n\n"
@@ -8621,6 +8701,7 @@ if prompt:
                 "3. 'USER FILES' are attachments. Read/Write/Delete them as requested.\n"
                 "4. CRITICAL NEGATIVE CONSTRAINT: You are a conversational Co-Pilot. You MUST NOT propose any memory slot updates, output JSON for system changes, or attempt to directly modify the system state in your responses. All system updates are handled by other engines and the Staging Area.\n"
                 "5. OUTPUT RULE: Do not output internal reasoning or 'scratchpad' thoughts. Respond DIRECTLY to the user.\n"
+                "6. Follow TEMPORAL GROUNDING for any dates, recency buckets, or 'as of' labels.\n"
             )
 
             final_prompt = prompt
@@ -8716,7 +8797,7 @@ if prompt:
                             st.session_state.temp_web_ctx = ""
 
                     # Always save the reply (not only when assimilation markers appear).
-                    st.session_state.messages.append({"role": "model", "content": final_text})
+                    st.session_state.messages.append(make_chat_message("model", final_text))
                     # Purge any older unanswered user bubbles left by early history saves.
                     _scrubbed, _scrub_changed = scrub_orphan_user_turns(
                         st.session_state.messages,
