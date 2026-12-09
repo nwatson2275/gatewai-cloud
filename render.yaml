@@ -9,7 +9,7 @@ services:
     runtime: python
     plan: starter
     region: oregon
-    branch: main
+    branch: vitality-kernel-prototype
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn gatewai_server:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /healthz
@@ -22,6 +22,12 @@ services:
         value: "3.12.8"
       - key: STREAMLIT_BROWSER_GATHER_USAGE_STATS
         value: "false"
+      # Keep CORS enabled so Render logs don't warn about open WebSocket origins,
+      # and phone browsers keep same-origin wss:// handshakes on the Render URL.
+      - key: STREAMLIT_SERVER_ENABLE_CORS
+        value: "true"
+      - key: STREAMLIT_SERVER_ENABLE_XSRF_PROTECTION
+        value: "true"
       - key: GEMINI_API_KEY
         sync: false
       - key: DEEPSEEK_API_KEY

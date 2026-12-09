@@ -1,7 +1,10 @@
 [server]
 headless = true
+# Keep CORS on (Streamlit default). enableCORS=false triggers the scary
+# WebSocket-origin warning and is not needed for phone access on LAN/cloud.
+# Same-origin phone sessions (http://<lan-ip>:8501) are accepted automatically.
+enableCORS = true
 enableXsrfProtection = true
-enableCORS = false
 maxUploadSize = 100
 
 [browser]
