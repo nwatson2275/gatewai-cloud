@@ -507,6 +507,7 @@ def scrub_chat_hold():
     st.session_state.pop("unanswered_attempt", None)
     st.session_state.pop("prompt_submit_in_flight", None)
     st.session_state.pop("_chat_submit_this_run", None)
+    st.session_state.pop("pending_chat_images", None)
     clear_pending_turn()
 
 
@@ -1852,6 +1853,8 @@ def _commit_staged_slot(slot_name, new_content_str):
         "shadow_engine_set", "transcribe_engine_set", "selected_lens_name",
         "temp_val", "top_p_val", "memory_depth_val", "harvest_batch_size_val",
         "compaction_threshold",
+        "chat_reasoning_effort", "ingest_reasoning_effort",
+        "harvest_reasoning_effort", "shadow_reasoning_effort",
         "last_harvest_message_index", "review_mode_active", "auto_shadow_active",
     ]
     for key in config_keys:
@@ -2081,6 +2084,8 @@ def render_staging_area():
                     "shadow_engine_set", "transcribe_engine_set", "selected_lens_name",
                     "temp_val", "top_p_val", "memory_depth_val", "harvest_batch_size_val",
                     "compaction_threshold",
+                    "chat_reasoning_effort", "ingest_reasoning_effort",
+                    "harvest_reasoning_effort", "shadow_reasoning_effort",
                     "last_harvest_message_index", "review_mode_active", "auto_shadow_active",
                 ]
                 for key in config_keys:
@@ -2145,26 +2150,163 @@ def render_folder_picker(key_prefix, current="", metadata=None, label="Folder"):
 
 # --- LLM PROVIDER ROUTING (Gemini + DeepSeek) ---
 DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
+DEEPSEEK_VISION_MODEL = "deepseek-flash"
+DEEPSEEK_REASONING_OPTIONS = ["none", "low", "high", "max"]
+DEEPSEEK_REASONING_DEFAULTS = {
+    "chat": "high",
+    "ingest": "low",
+    "harvest": "none",
+    "shadow": "low",
+}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+IMAGE_MIME_BY_EXT = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+MAX_IMAGE_BYTES = 32 * 1024 * 1024
+CHAT_IMAGE_FILE_TYPES = ["png", "jpg", "jpeg", "webp", "gif"]
 
 def is_deepseek_engine(engine_name):
     return str(engine_name or "").lower().startswith("deepseek")
 
-def _parts_to_text(parts):
+def is_image_filename(name):
+    return os.path.splitext(str(name or "").lower())[1] in IMAGE_EXTENSIONS
+
+def image_mime_for_name(name, fallback="image/png"):
+    return IMAGE_MIME_BY_EXT.get(os.path.splitext(str(name or "").lower())[1], fallback)
+
+def deepseek_supports_vision(engine_name):
+    return str(engine_name or "").lower() in {
+        "deepseek-flash",
+        "deepseek-v4-flash",
+        "deepseek-v4-flash-vision-exp",
+    }
+
+def vision_engine_for(engine_name):
+    """Return (engine, used_flash_fallback). deepseek-v4-pro cannot see images."""
+    if is_deepseek_engine(engine_name) and not deepseek_supports_vision(engine_name):
+        return DEEPSEEK_VISION_MODEL, True
+    return engine_name, False
+
+def coerce_reasoning_effort(value, role="chat"):
+    effort = str(value or "").strip().lower()
+    if effort in DEEPSEEK_REASONING_OPTIONS:
+        return effort
+    return DEEPSEEK_REASONING_DEFAULTS.get(role, "high")
+
+def session_reasoning_effort(role):
+    return coerce_reasoning_effort(
+        st.session_state.get(f"{role}_reasoning_effort"),
+        role,
+    )
+
+def role_gen_config(role, engine_name, temperature=None, top_p=None, extra=None):
+    cfg = {}
+    if temperature is not None:
+        cfg["temperature"] = temperature
+    if top_p is not None:
+        cfg["top_p"] = top_p
+    if extra:
+        cfg.update(extra)
+    if is_deepseek_engine(engine_name):
+        cfg["reasoning_effort"] = session_reasoning_effort(role)
+    return cfg
+
+def encode_image_data_url(data, mime):
+    return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+
+def read_image_bytes(source, name=None):
+    """Return (bytes, mime, filename). Raises ValueError if oversized."""
+    filename = name or getattr(source, "name", None) or "image.png"
+    if hasattr(source, "getvalue"):
+        data = source.getvalue()
+    elif hasattr(source, "read"):
+        data = source.read()
+    elif isinstance(source, (bytes, bytearray)):
+        data = bytes(source)
+    else:
+        with open(source, "rb") as f:
+            data = f.read()
+        filename = name or os.path.basename(str(source))
+    if not data:
+        raise ValueError(f"{filename} is empty.")
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError(f"{filename} is larger than 32 MiB.")
+    mime = getattr(source, "type", None) or image_mime_for_name(filename)
+    if not str(mime).startswith("image/"):
+        mime = image_mime_for_name(filename)
+    return data, mime, filename
+
+def _inline_image_from_part(part):
+    if isinstance(part, dict):
+        if part.get("type") == "image_url":
+            url = ((part.get("image_url") or {}).get("url") or "").strip()
+            return url or None
+        inline = part.get("inline_data") or {}
+        data = inline.get("data")
+        mime = inline.get("mime_type") or "image/png"
+        if data:
+            if isinstance(data, bytes):
+                return encode_image_data_url(data, mime)
+            text = str(data)
+            return text if text.startswith("data:") else f"data:{mime};base64,{text}"
+        return None
+    inline = getattr(part, "inline_data", None)
+    if inline is None:
+        return None
+    data = getattr(inline, "data", None)
+    mime = getattr(inline, "mime_type", None) or "image/png"
+    if not data:
+        return None
+    if isinstance(data, bytes):
+        return encode_image_data_url(data, mime)
+    text = str(data)
+    return text if text.startswith("data:") else f"data:{mime};base64,{text}"
+
+def _parts_to_openai_content(parts):
     if parts is None:
         return ""
     if isinstance(parts, str):
         return parts
-    if isinstance(parts, list):
-        texts = []
-        for part in parts:
-            if isinstance(part, str):
+    if not isinstance(parts, list):
+        parts = [parts]
+    blocks = []
+    texts = []
+    has_image = False
+    for part in parts:
+        if isinstance(part, str):
+            if part:
+                blocks.append({"type": "text", "text": part})
                 texts.append(part)
-            elif isinstance(part, dict):
-                texts.append(part.get("text", ""))
-            else:
-                texts.append(getattr(part, "text", str(part)))
-        return "\n".join([t for t in texts if t])
-    return str(parts)
+            continue
+        image_url = _inline_image_from_part(part)
+        if image_url:
+            has_image = True
+            blocks.append({"type": "image_url", "image_url": {"url": image_url}})
+            continue
+        if isinstance(part, dict):
+            text = part.get("text", "")
+        else:
+            text = getattr(part, "text", "") or ""
+        if text:
+            blocks.append({"type": "text", "text": str(text)})
+            texts.append(str(text))
+    if has_image:
+        return blocks or ""
+    return "\n".join(texts)
+
+def _parts_to_text(parts):
+    content = _parts_to_openai_content(parts)
+    if isinstance(content, list):
+        return "\n".join(
+            str(block.get("text") or "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
+    return content if isinstance(content, str) else str(content or "")
 
 def _contents_to_openai_messages(contents):
     if isinstance(contents, str):
@@ -2185,25 +2327,31 @@ def _contents_to_openai_messages(contents):
         role = item.get("role", "user")
         if role == "model":
             role = "assistant"
-        text = _parts_to_text(item.get("parts", item.get("content", "")))
-        messages.append({"role": role, "content": text})
+        raw_content = item.get("content", None)
+        if isinstance(raw_content, list):
+            content = _parts_to_openai_content(raw_content)
+        else:
+            content = _parts_to_openai_content(item.get("parts", raw_content if raw_content is not None else ""))
+        messages.append({"role": role, "content": content})
     return messages if messages else [{"role": "user", "content": str(contents)}]
 
 def _extract_gen_config(config):
     if config is None:
-        return None, None, None, None
+        return None, None, None, None, None
     if isinstance(config, dict):
         return (
             config.get("temperature"),
             config.get("top_p"),
             config.get("system_instruction"),
             config.get("max_output_tokens") or config.get("max_tokens"),
+            config.get("reasoning_effort"),
         )
     return (
         getattr(config, "temperature", None),
         getattr(config, "top_p", None),
         getattr(config, "system_instruction", None),
         getattr(config, "max_output_tokens", None) or getattr(config, "max_tokens", None),
+        getattr(config, "reasoning_effort", None),
     )
 
 class _SimpleLLMResponse:
@@ -2219,11 +2367,23 @@ class DeepSeekModels:
             raise ValueError("DeepSeek API key is missing. Add it in the sidebar.")
 
         messages = _contents_to_openai_messages(contents)
-        temperature, top_p, system_instruction, max_output_tokens = _extract_gen_config(config)
+        temperature, top_p, system_instruction, max_output_tokens, reasoning_effort = _extract_gen_config(config)
         if system_instruction:
             messages = [{"role": "system", "content": str(system_instruction)}] + messages
 
+        has_image = any(
+            isinstance(msg.get("content"), list)
+            and any(isinstance(block, dict) and block.get("type") == "image_url" for block in msg.get("content"))
+            for msg in messages
+        )
+        if has_image and not deepseek_supports_vision(model):
+            print(f"WARNING: {model} cannot see images; falling back to {DEEPSEEK_VISION_MODEL}.")
+            model = DEEPSEEK_VISION_MODEL
         payload = {"model": model, "messages": messages, "stream": False}
+        effort = coerce_reasoning_effort(reasoning_effort or "high", "chat")
+        payload["reasoning_effort"] = effort
+        if effort == "none":
+            payload["thinking"] = {"type": "disabled"}
         if temperature is not None:
             payload["temperature"] = temperature
         if top_p is not None:
@@ -2248,7 +2408,10 @@ class DeepSeekModels:
             message = data["choices"][0]["message"]
             text = (message.get("content") or "").strip()
             if not text:
-                text = (message.get("reasoning_content") or message.get("reasoning") or "").strip()
+                fallback = (message.get("reasoning_content") or message.get("reasoning") or "").strip()
+                if fallback:
+                    print("WARNING: DeepSeek returned empty content; using reasoning_content as last resort.")
+                    text = fallback
         except (KeyError, IndexError, TypeError):
             raise RuntimeError(f"Unexpected DeepSeek API response: {data}")
         return _SimpleLLMResponse(text)
@@ -2523,6 +2686,10 @@ ENGINE_ROOM_FIELDS = (
     ("selected_lens_name", "domain_lens"),
     ("temp_val", "temperature"),
     ("top_p_val", "top_p"),
+    ("chat_reasoning_effort", "chat_reasoning_effort"),
+    ("ingest_reasoning_effort", "ingest_reasoning_effort"),
+    ("harvest_reasoning_effort", "harvest_reasoning_effort"),
+    ("shadow_reasoning_effort", "shadow_reasoning_effort"),
     ("memory_depth_val", "memory_depth"),
     ("harvest_batch_size_val", "harvest_batch_size"),
     ("compaction_threshold", "compaction_threshold"),
@@ -3628,6 +3795,10 @@ def save_project_state(state, name, silent=False):
                 "domain_lens": saved_config_value("selected_lens_name", "domain_lens", "General"),
                 "temperature": saved_config_value("temp_val", "temperature", 0.7),
                 "top_p": saved_config_value("top_p_val", "top_p", 0.9),
+                "chat_reasoning_effort": saved_config_value("chat_reasoning_effort", "chat_reasoning_effort", "high"),
+                "ingest_reasoning_effort": saved_config_value("ingest_reasoning_effort", "ingest_reasoning_effort", "low"),
+                "harvest_reasoning_effort": saved_config_value("harvest_reasoning_effort", "harvest_reasoning_effort", "none"),
+                "shadow_reasoning_effort": saved_config_value("shadow_reasoning_effort", "shadow_reasoning_effort", "low"),
                 "memory_depth": saved_config_value("memory_depth_val", "memory_depth", 3),
                 "harvest_batch_size": saved_config_value("harvest_batch_size_val", "harvest_batch_size", 15),
                 "compaction_threshold": saved_config_value("compaction_threshold", "compaction_threshold", 50000),
@@ -3803,6 +3974,9 @@ def get_asset_content(selected_assets, asset_dir):
     content = ""
     for a in selected_assets:
         p = os.path.join(asset_dir, a)
+        if is_image_filename(a):
+            content += f"\n--- IMAGE ASSET: {a} (vision input; not plain text) ---\n"
+            continue
         if a.endswith('.pdf'):
             try:
                 reader = PdfReader(p)
@@ -3815,6 +3989,76 @@ def get_asset_content(selected_assets, asset_dir):
                     content += f"\n--- FILE: {a} ---\n{f.read()}\n"
             except: content += f"\n[Error reading {a}]\n"
     return content
+
+def collect_image_payloads_from_assets(selected_assets, asset_dir):
+    payloads = []
+    for name in selected_assets or []:
+        if not is_image_filename(name):
+            continue
+        path = os.path.join(asset_dir, name)
+        data, mime, filename = read_image_bytes(path, name)
+        payloads.append({"name": filename, "mime": mime, "data": data})
+    return payloads
+
+def describe_image_for_memory(image_payload, engine_name, temperature=0.7, top_p=0.9):
+    """Ask the ingest/chat vision engine to extract Master Record facts from one image."""
+    vision_eng, used_fallback = vision_engine_for(engine_name)
+    client = get_llm_client(vision_eng)
+    prompt = (
+        "Describe this image and extract facts useful for a project Master Record. "
+        "Include visible text, labels, diagrams, UI details, and other notable information. "
+        "Return plain markdown with no preamble."
+    )
+    if is_deepseek_engine(vision_eng):
+        contents = [{
+            "role": "user",
+            "parts": [
+                {"text": prompt},
+                {"inline_data": {"mime_type": image_payload["mime"], "data": image_payload["data"]}},
+            ],
+        }]
+        cfg = role_gen_config("ingest", vision_eng, temperature, top_p)
+    else:
+        contents = [
+            types.Part.from_bytes(data=image_payload["data"], mime_type=image_payload["mime"]),
+            prompt,
+        ]
+        cfg = {"temperature": temperature, "top_p": top_p}
+    text = client.models.generate_content(model=vision_eng, contents=contents, config=cfg).text
+    return (text or "").strip(), used_fallback, vision_eng
+
+def collect_current_turn_chat_images(asset_dir, selected_assets):
+    """Current-turn chat attachments plus selected image assets for vision."""
+    images = []
+    seen = set()
+    for img in list(st.session_state.get("pending_chat_images") or []):
+        key = (img.get("name"), len(img.get("data") or b""))
+        images.append(img)
+        seen.add(key)
+    for img in collect_image_payloads_from_assets(selected_assets, asset_dir):
+        key = (img.get("name"), len(img.get("data") or b""))
+        if key in seen:
+            continue
+        images.append(img)
+        seen.add(key)
+    return images
+
+def append_images_to_chat_turn(chat, prompt_text, images, engine_name):
+    parts = [{"text": prompt_text}]
+    if images:
+        if is_deepseek_engine(engine_name):
+            for img in images:
+                parts.append({
+                    "inline_data": {
+                        "mime_type": img["mime"],
+                        "data": img["data"],
+                    }
+                })
+        else:
+            for img in images:
+                parts.append(types.Part.from_bytes(data=img["data"], mime_type=img["mime"]))
+    chat.append({"role": "user", "parts": parts})
+    return chat
 
 def chunk_text(text, chunk_size=15000):
     encoded = text.encode('utf-8')
@@ -4165,6 +4409,8 @@ def request_harvest_json(client, engine_name, prompt, temperature=0.7, top_p=0.9
         "top_p": top_p,
         "max_output_tokens": 65536,
     }
+    if is_deepseek_engine(engine_name):
+        base_config["reasoning_effort"] = session_reasoning_effort("harvest")
     text_resp = ""
     last_err = None
     attempts = [base_config]
@@ -5517,10 +5763,7 @@ def run_shadow_dispatcher(history_list, current_state, loaded_metadata, domain_c
         triage_resp = shadow_client.models.generate_content(
             model=engine_name,
             contents=triage_prompt,
-            config={
-                "temperature": temp,
-                "top_p": top_p
-                }
+            config=role_gen_config("shadow", engine_name, temp, top_p),
         )
 
         triage_text = safe_read(triage_resp).strip()
@@ -5594,10 +5837,7 @@ def run_shadow_dispatcher(history_list, current_state, loaded_metadata, domain_c
             upd_resp = shadow_client.models.generate_content(
                 model=engine_name,
                 contents=p,
-                config={
-                    "temperature": temp,
-                    "top_p": top_p
-                    }
+                config=role_gen_config("shadow", engine_name, temp, top_p),
             )
             raw_text = safe_read(upd_resp).strip()
             #print(f"DEBUG SHADOW AI_MANAGED: Raw AI response for '{target}' (first 500 chars):\n{raw_text[:500]}...\n")
@@ -5841,6 +6081,10 @@ if st.session_state.loaded_project != st.session_state.active_project:
 
         st.session_state.temp_val = cfg.get("temperature", 0.7)
         st.session_state.top_p_val = cfg.get("top_p", 0.9)
+        st.session_state.chat_reasoning_effort = coerce_reasoning_effort(cfg.get("chat_reasoning_effort"), "chat")
+        st.session_state.ingest_reasoning_effort = coerce_reasoning_effort(cfg.get("ingest_reasoning_effort"), "ingest")
+        st.session_state.harvest_reasoning_effort = coerce_reasoning_effort(cfg.get("harvest_reasoning_effort"), "harvest")
+        st.session_state.shadow_reasoning_effort = coerce_reasoning_effort(cfg.get("shadow_reasoning_effort"), "shadow")
         st.session_state.memory_depth_val = cfg.get("memory_depth", 3)
         st.session_state.harvest_batch_size_val = int(cfg.get("harvest_batch_size", 15) or 15)
         st.session_state.compaction_threshold = cfg.get("compaction_threshold", 50000)
@@ -5956,11 +6200,14 @@ else:
     chat_input_key = f"{MAIN_CHAT_INPUT_KEY}_{st.session_state.main_chat_input_nonce}"
 
 submitted = st.chat_input(
-    "Enter or dictate a message...",
+    "Enter, dictate, or attach images...",
     accept_audio=True,
+    accept_file="multiple",
+    file_type=CHAT_IMAGE_FILE_TYPES,
     key=chat_input_key,
 )
 if submitted is not None:
+    attached_files = []
     if isinstance(submitted, str):
         typed = submitted.strip()
     else:
@@ -5970,7 +6217,11 @@ if submitted is not None:
         audio = getattr(submitted, "audio", None)
         if audio is None and hasattr(submitted, "get"):
             audio = submitted.get("audio")
-        if audio and not typed:
+        attached_files = getattr(submitted, "files", None)
+        if attached_files is None and hasattr(submitted, "get"):
+            attached_files = submitted.get("files")
+        attached_files = list(attached_files or [])
+        if audio and not typed and not attached_files:
             try:
                 with st.spinner("Transcribing dictation…"):
                     t_eng = st.session_state.get("transcribe_engine_set", "gemini-2.5-flash-lite")
@@ -5995,6 +6246,22 @@ if submitted is not None:
             st.rerun()
         else:
             typed = typed
+    pending_images = []
+    if attached_files:
+        try:
+            for uploaded in attached_files:
+                data, mime, filename = read_image_bytes(uploaded)
+                pending_images.append({"name": filename, "mime": mime, "data": data})
+        except Exception as e:
+            st.session_state.dictation_notice = ("error", f"Image attach failed: {e}")
+            st.rerun()
+        markers = "\n".join(f"[Attached image: {img['name']}]" for img in pending_images)
+        if not typed:
+            typed = "Describe the attached image(s)."
+        typed = f"{typed}\n\n{markers}".strip()
+        st.session_state.pending_chat_images = pending_images
+    else:
+        st.session_state.pop("pending_chat_images", None)
     if typed:
         messages = st.session_state.get("messages") or []
         already_answered = (
@@ -6440,14 +6707,25 @@ with st.sidebar:
         paths = get_project_paths(st.session_state.active_project)
         asset_dir = paths["assets"]
 
-        uploaded_files = st.file_uploader("Upload Asset", type=['pdf', 'txt', 'md'], label_visibility="collapsed", accept_multiple_files=True)
+        uploaded_files = st.file_uploader(
+            "Upload Asset",
+            type=['pdf', 'txt', 'md'] + CHAT_IMAGE_FILE_TYPES,
+            label_visibility="collapsed",
+            accept_multiple_files=True,
+        )
         if uploaded_files:
+            saved_count = 0
             for up in uploaded_files: # Loop through each uploaded file
                 # Ensure the filename is safe before saving
                 safe_filename = os.path.basename(up.name)
+                if is_image_filename(safe_filename) and getattr(up, "size", 0) > MAX_IMAGE_BYTES:
+                    st.error(f"{safe_filename} is larger than 32 MiB.")
+                    continue
                 file_path = os.path.join(asset_dir, safe_filename)
                 with open(file_path, "wb") as f: f.write(up.getbuffer())
-            st.success(f"Uploaded {len(uploaded_files)} file(s).")
+                saved_count += 1
+            if saved_count:
+                st.success(f"Uploaded {saved_count} file(s).")
         options = os.listdir(asset_dir)
 
         # Initialize the widget's state only if it doesn't exist
@@ -6504,34 +6782,32 @@ with st.sidebar:
                                     initial_mr_content = st.session_state.get('MI_Master_Record', '')
 
                                 raw_asset_content = get_asset_content(sel_assets, asset_dir)
+                                image_payloads = collect_image_payloads_from_assets(sel_assets, asset_dir)
                                 w_eng = st.session_state.get('ingest_engine_set', 'gemini-2.5-pro')
                                 ingest_client = get_llm_client(w_eng)
+                                ingest_temp = st.session_state.get('temp_val', 0.7)
+                                ingest_top_p = st.session_state.get('top_p_val', 0.9)
                                 #genai.configure(api_key=st.secrets.get("GEMINI_API_KEY", default_key))
                                 #read_model = genai.GenerativeModel(w_eng)
                                 chunks = chunk_text(raw_asset_content, chunk_size=15000)
+                                total_steps = max(1, len(chunks) + len(image_payloads))
                                 progress_bar = st.progress(0, text="Initializing...")
                                 
                                 new_mr_content = initial_mr_content
-                                for i, chunk in enumerate(chunks):
-                                    st.session_state.role_stats["ingest"] += 1
-                                    progress_bar.progress((i + 1) / len(chunks), text=f"Processing {i+1}/{len(chunks)}...")
+                                si_identity_content = st.session_state.get('SI_Identity', 'Default Identity: Focus on accuracy and coherence.')
+                                mc_project_status_content = st.session_state.get('MC_Project_Status', 'Project Purpose')
 
-                                    # Fetch SI_Identity content to make the prompt state-aware
-                                    si_identity_content = st.session_state.get('SI_Identity', 'Default Identity: Focus on accuracy and coherence.')
-
-                                    # Fetch Project Status content to make the prompt objective-aware
-                                    mc_project_status_content = st.session_state.get('MC_Project_Status', 'Project Purpose')
-
+                                def integrate_chunk_into_master_record(chunk_text_value, current_mr):
                                     p_record = f"""
                                     [SYSTEM JOB: MASTER RECORD INTEGRATION]
                                     ROLE: Master Archivist. Integrate new data while preserving history.
 
 
                                     **CURRENT MI_MASTER_RECORD CONTENT:**
-                                    {new_mr_content}
+                                    {current_mr}
 
                                     **NEW TEXT TO ADD AND INTEGRATE:**
-                                    {chunk}
+                                    {chunk_text_value}
                                     ** END OF NEW TEXT **
 
                                     **INSTRUCTIONS:**
@@ -6549,7 +6825,38 @@ with st.sidebar:
                                     6. **CONCISENESS:** While preserving critical details, strive for conciseness where appropriate, but prioritize completeness of foundational information over brevity.
                                     6. **OUTPUT:** Provide the complete, updated MI_Master_Record content. Do not include any conversational filler or extra markdown fences. Do not include GATEWAI SYSTEM IDENTITY or PROJECT STATUS.
                                     """
-                                    new_mr_content = ingest_client.models.generate_content(model=w_eng, contents=p_record, config={"temperature": temp_val if 'temp_val' in locals() else 0.7, "top_p": top_p_val if 'top_p_val' in locals() else 0.9}).text
+                                    return ingest_client.models.generate_content(
+                                        model=w_eng,
+                                        contents=p_record,
+                                        config=role_gen_config("ingest", w_eng, ingest_temp, ingest_top_p),
+                                    ).text
+
+                                step = 0
+                                for i, chunk in enumerate(chunks):
+                                    st.session_state.role_stats["ingest"] += 1
+                                    step += 1
+                                    progress_bar.progress(step / total_steps, text=f"Processing text {i+1}/{len(chunks)}...")
+                                    new_mr_content = integrate_chunk_into_master_record(chunk, new_mr_content)
+
+                                for i, image_payload in enumerate(image_payloads):
+                                    st.session_state.role_stats["ingest"] += 1
+                                    step += 1
+                                    progress_bar.progress(
+                                        step / total_steps,
+                                        text=f"Reading image {i+1}/{len(image_payloads)}: {image_payload['name']}",
+                                    )
+                                    image_facts, used_fallback, vision_eng = describe_image_for_memory(
+                                        image_payload, w_eng, ingest_temp, ingest_top_p
+                                    )
+                                    if used_fallback:
+                                        st.caption(
+                                            f"{image_payload['name']}: {w_eng} cannot see images, so this read used {vision_eng}."
+                                        )
+                                    image_chunk = (
+                                        f"--- IMAGE ASSET: {image_payload['name']} ---\n"
+                                        f"{image_facts or '[No visual facts extracted]'}"
+                                    )
+                                    new_mr_content = integrate_chunk_into_master_record(image_chunk, new_mr_content)
 
                                 #st.session_state.MI_Master_Record = new_mr_content
                                 #st.success(f"Processed {len(chunks)} segments into Master Record.")
@@ -6557,14 +6864,16 @@ with st.sidebar:
                                 if "pending_updates" not in st.session_state:
                                     st.session_state.pending_updates = {}
                                 st.session_state.pending_updates["MI_Master_Record"] = new_mr_content # STAGE UPDATE
-                                st.success(f"Processed {len(chunks)} segments into Master Record. Queued for Review.")
+                                st.success(
+                                    f"Processed {len(chunks)} text segment(s) and {len(image_payloads)} image(s) into Master Record. Queued for Review."
+                                )
 
                                 with st.spinner("Performing holistic Frontier analysis..."):
                                     st.session_state.role_stats["ingest"] += 1
                                     p_frontier = f"[SYSTEM JOB: GAP ANALYSIS]\nAnalyze the complete document below to identify new 'Active Risks', 'Strategic Unknowns', or 'Key Open Questions'.\n\nDOCUMENT:\n{new_mr_content}\n\nCURRENT FRONTIER:\n{st.session_state.get('MC_Frontier','')}"
                                     #st.session_state.MC_Frontier = read_model.generate_content(p_frontier).text
                                     #st.session_state.MC_Frontier = read_model.generate_content(p_frontier).text # REMOVE THIS LINE
-                                    frontier_text = ingest_client.models.generate_content(model=w_eng, contents=p_frontier, config={"temperature": temp_val if 'temp_val' in locals() else 0.7, "top_p": top_p_val if 'top_p_val' in locals() else 0.9}).text
+                                    frontier_text = ingest_client.models.generate_content(model=w_eng, contents=p_frontier, config=role_gen_config("ingest", w_eng, ingest_temp, ingest_top_p)).text
                                     if "pending_updates" not in st.session_state:
                                         st.session_state.pending_updates = {}
                                     st.session_state.pending_updates["MC_Frontier"] = frontier_text # STAGE UPDATE
@@ -6610,7 +6919,19 @@ with st.sidebar:
 
                                     # 2. Extract content
                                     content = ""
-                                    if asset_name.lower().endswith('.pdf'):
+                                    if is_image_filename(asset_name):
+                                        data, mime, filename = read_image_bytes(asset_path, asset_name)
+                                        content, used_fallback, vision_eng = describe_image_for_memory(
+                                            {"name": filename, "mime": mime, "data": data},
+                                            st.session_state.get("ingest_engine_set", "gemini-2.5-pro"),
+                                            st.session_state.get("temp_val", 0.7),
+                                            st.session_state.get("top_p_val", 0.9),
+                                        )
+                                        if used_fallback:
+                                            st.caption(
+                                                f"{asset_name}: ingest engine cannot see images, so this read used {vision_eng}."
+                                            )
+                                    elif asset_name.lower().endswith('.pdf'):
                                         reader = PdfReader(asset_path)
                                         content = "\n".join([page.extract_text() for page in reader.pages if page.extract_text()])
                                     else:
@@ -7078,7 +7399,8 @@ with st.sidebar:
                         report_harvest_error(
                             f"{harvest_stats['empty_replies']} of {harvest_stats['chunks']} chunks returned no JSON",
                             "The harvest model came back empty on those chunks (common when a reasoning/thinking model spends the whole token budget before writing JSON). "
-                            "Successful chunks are staged. Approve them, then run Harvest again — or set Harvest Engine to gemini-2.5-flash / deepseek-flash.",
+                            "Successful chunks are staged. Approve them, then run Harvest again — or set Harvest Engine to gemini-2.5-flash / deepseek-flash. "
+                            "If Harvest is on DeepSeek, keep Harvest reasoning at none unless the JSON is valid but too thin.",
                         )
 
                     # Stage first so a later save cannot discard the harvest.
@@ -7158,6 +7480,8 @@ with st.sidebar:
                     config_keys = ["chat_engine_set", "ingest_engine_set", "harvest_engine_set", "shadow_engine_set", "transcribe_engine_set",
                                 "selected_lens_name", "temp_val", "top_p_val", "memory_depth_val", "harvest_batch_size_val",
                                 "compaction_threshold",
+                                "chat_reasoning_effort", "ingest_reasoning_effort",
+                                "harvest_reasoning_effort", "shadow_reasoning_effort",
                                 "last_harvest_message_index", "review_mode_active", "auto_shadow_active"]
                     for key in config_keys:
                         save_state_dict[key] = st.session_state.get(key)
@@ -7239,7 +7563,7 @@ with st.sidebar:
                         spark_client = get_llm_client(c_eng)
                         #genai.configure(api_key=st.secrets.get("GEMINI_API_KEY", default_key))
                         p = f"""[SYSTEM JOB: LATERAL THINKING]\nCONTEXT: {st.session_state.get('MI_Master_Record','')}\nINSTRUCTIONS: Find unrelated facts and force a collision. Propose a high-potential, high-uncertainty idea."""
-                        resp = spark_client.models.generate_content(model=c_eng,contents =p,config={"temperature": temp_val if 'temp_val' in locals() else 0.7, "top_p": top_p_val if 'top_p_val' in locals() else 0.9})
+                        resp = spark_client.models.generate_content(model=c_eng,contents =p,config=role_gen_config("chat", c_eng, temp_val if 'temp_val' in locals() else 0.7, top_p_val if 'top_p_val' in locals() else 0.9))
     #                    resp = spark_model.generate_content(p)
                         st.session_state.messages.append(
                             make_chat_message("model", f"⚡ **SPARK:**\n{resp.text}")
@@ -7485,6 +7809,10 @@ with st.sidebar:
             save_state_dict["selected_lens_name"] = st.session_state.selected_lens_name
             save_state_dict["temp_val"] = st.session_state.get('temp_val', 0.7)
             save_state_dict["top_p_val"] = st.session_state.get('top_p_val', 0.9)
+            save_state_dict["chat_reasoning_effort"] = st.session_state.get("chat_reasoning_effort", "high")
+            save_state_dict["ingest_reasoning_effort"] = st.session_state.get("ingest_reasoning_effort", "low")
+            save_state_dict["harvest_reasoning_effort"] = st.session_state.get("harvest_reasoning_effort", "none")
+            save_state_dict["shadow_reasoning_effort"] = st.session_state.get("shadow_reasoning_effort", "low")
             save_state_dict["memory_depth_val"] = st.session_state.get('memory_depth_val', 3) # <--- ADD THIS LINE
             save_state_dict["harvest_batch_size_val"] = st.session_state.get('harvest_batch_size_val', 15)
             save_state_dict["compaction_threshold"] = st.session_state.get('compaction_threshold', 50000)
@@ -7686,7 +8014,10 @@ with st.sidebar:
             save_state_dict["messages"] = st.session_state.messages
             config_keys = ["chat_engine_set", "ingest_engine_set", "harvest_engine_set", "shadow_engine_set", "transcribe_engine_set",
                            "selected_lens_name", "temp_val", "top_p_val", "memory_depth_val", "harvest_batch_size_val",
-                           "compaction_threshold","last_harvest_message_index", "review_mode_active", "auto_shadow_active"] # ADD THIS KEY
+                           "compaction_threshold",
+                           "chat_reasoning_effort", "ingest_reasoning_effort",
+                           "harvest_reasoning_effort", "shadow_reasoning_effort",
+                           "last_harvest_message_index", "review_mode_active", "auto_shadow_active"] # ADD THIS KEY
             for key in config_keys:
                 save_state_dict[key] = st.session_state.get(key) # Ensure it's pulled from session_state
 
@@ -7963,10 +8294,42 @@ with st.sidebar:
         # Each project has its own menus. A shared menu was keeping one project's
         # engines and sometimes writing the built-in defaults over the saved ones.
         chat_engine = bind_choice("chat_engine_set", model_options, "gemini-2.5-flash", "Chat Engine:")
+        if is_deepseek_engine(chat_engine):
+            bind_choice(
+                "chat_reasoning_effort",
+                DEEPSEEK_REASONING_OPTIONS,
+                "high",
+                "Chat DeepSeek reasoning:",
+                "none disables thinking. high is the DeepSeek default.",
+            )
         ingest_engine = bind_choice("ingest_engine_set", model_options, "gemini-2.5-pro", "Ingest Engine (Files):", "For reading PDFs/Docs")
+        if is_deepseek_engine(ingest_engine):
+            bind_choice(
+                "ingest_reasoning_effort",
+                DEEPSEEK_REASONING_OPTIONS,
+                "low",
+                "Ingest DeepSeek reasoning:",
+                "low is usually enough for Deep Read. none is fastest.",
+            )
         harvest_engine = bind_choice("harvest_engine_set", model_options, "gemini-2.5-pro", "Harvest Engine (Sync):", "For compiling Master Record")
+        if is_deepseek_engine(harvest_engine):
+            bind_choice(
+                "harvest_reasoning_effort",
+                DEEPSEEK_REASONING_OPTIONS,
+                "none",
+                "Harvest DeepSeek reasoning:",
+                "none keeps Harvest JSON reliable. Raise only if merges look too thin.",
+            )
         st.caption("ℹ️ *Recommend 'Pro' for Harvest. Quality > Speed.*")
         shadow_engine = bind_choice("shadow_engine_set", model_options, "gemini-2.5-flash-lite", "Shadow Engine (Background):", "For quick triage")
+        if is_deepseek_engine(shadow_engine):
+            bind_choice(
+                "shadow_reasoning_effort",
+                DEEPSEEK_REASONING_OPTIONS,
+                "low",
+                "Shadow DeepSeek reasoning:",
+                "low keeps background triage faster. none disables thinking.",
+            )
 
         transcribe_options = [m for m in model_options if not is_deepseek_engine(m)]
         transcribe_engine = bind_choice(
@@ -7980,7 +8343,7 @@ with st.sidebar:
 
         selected_engines = [chat_engine, ingest_engine, harvest_engine, shadow_engine]
         if any(is_deepseek_engine(eng) for eng in selected_engines):
-            st.caption("ℹ️ DeepSeek engines use the DeepSeek API key in the sidebar. Google Search grounding stays Gemini-only.")
+            st.caption("ℹ️ DeepSeek engines use the DeepSeek API key in the sidebar. Google Search grounding stays Gemini-only. Thinking mode ignores Temperature; top_p is constrained by DeepSeek.")
             if not st.session_state.get("deepseek_api_key"):
                 st.warning("DeepSeek is selected, but no DeepSeek API key is set.")
 
@@ -8152,15 +8515,29 @@ with st.sidebar:
                 help_engine = st.session_state.get('chat_engine_set', 'gemini-2.5-flash-lite') # Use the chat engine for help
                 help_ai_client = get_llm_client(help_engine)
 
-                help_response = help_ai_client.models.generate_content(
-                    model=help_engine,
-                    contents=help_history_for_ai + [{"role": "user", "parts": [{"text": help_prompt}]}], # Add current prompt to contents
-                    config=types.GenerateContentConfig(
-                        system_instruction=help_sys_instr + "\n\n" + help_context, # Combine system instruction with context
-                        temperature=0.5, # Keep help responses factual and less creative
-                        top_p=0.9
+                help_contents = help_history_for_ai + [{"role": "user", "parts": [{"text": help_prompt}]}]
+                if is_deepseek_engine(help_engine):
+                    help_response = help_ai_client.models.generate_content(
+                        model=help_engine,
+                        contents=help_contents,
+                        config=role_gen_config(
+                            "chat",
+                            help_engine,
+                            0.5,
+                            0.9,
+                            extra={"system_instruction": help_sys_instr + "\n\n" + help_context},
+                        ),
                     )
-                )
+                else:
+                    help_response = help_ai_client.models.generate_content(
+                        model=help_engine,
+                        contents=help_contents,
+                        config=types.GenerateContentConfig(
+                            system_instruction=help_sys_instr + "\n\n" + help_context, # Combine system instruction with context
+                            temperature=0.5, # Keep help responses factual and less creative
+                            top_p=0.9
+                        )
+                    )
 
                 help_ai_response_text = help_response.text.strip()
                 st.session_state.help_messages.append({"role": "model", "content": help_ai_response_text})
@@ -8235,7 +8612,7 @@ if st.session_state.get('compaction_choice_required', False):
                         """
 
                         # 3. Get AI response
-                        response = compact_client.models.generate_content(model=compact_eng, contents=p_summarize,config={"temperature": temp_val if 'temp_val' in locals() else 0.7, "top_p": top_p_val if 'top_p_val' in locals() else 0.9})
+                        response = compact_client.models.generate_content(model=compact_eng, contents=p_summarize,config=role_gen_config("harvest", compact_eng, temp_val if 'temp_val' in locals() else 0.7, top_p_val if 'top_p_val' in locals() else 0.9))
                         summary_text = response.text
 
                         # 4. Queue the proposal for the Staging Area
@@ -8296,7 +8673,7 @@ if st.session_state.get('compaction_choice_required', False):
                         """
 
                         # 3. Get AI response
-                        response = compact_client.models.generate_content(model=compact_eng, contents=p_refactor,config={"temperature": temp_val if 'temp_val' in locals() else 0.7, "top_p": top_p_val if 'top_p_val' in locals() else 0.9})
+                        response = compact_client.models.generate_content(model=compact_eng, contents=p_refactor,config=role_gen_config("harvest", compact_eng, temp_val if 'temp_val' in locals() else 0.7, top_p_val if 'top_p_val' in locals() else 0.9))
                         refactor_plan_text = response.text.strip()
                         # Step 1: More robustly find the JSON block within the AI's response.
                         # Prioritize code fences, then a standalone JSON object.
@@ -8785,7 +9162,7 @@ else:
                         p_explain = f"[SYSTEM JOB: EXPLAIN CODE SNIPPET]\nTASK: Provide a clear and concise explanation of the following code/text snippet.\n\n--- SNIPPET TO EXPLAIN ---\n```\n{pasted_text}\n```"
                         explain_eng = st.session_state.get("chat_engine_set", "gemini-2.5-flash")
                         explain_client = get_llm_client(explain_eng)
-                        response = explain_client.models.generate_content(model=explain_eng, contents=p_explain,config={"temperature": temp_val if 'temp_val' in locals() else 0.7, "top_p": top_p_val if 'top_p_val' in locals() else 0.9})
+                        response = explain_client.models.generate_content(model=explain_eng, contents=p_explain,config=role_gen_config("chat", explain_eng, temp_val if 'temp_val' in locals() else 0.7, top_p_val if 'top_p_val' in locals() else 0.9))
                         st.session_state.explain_text = response.text
                         if st.session_state.explain_text:
                             st.markdown("---")
@@ -8818,7 +9195,7 @@ else:
                         p_refactor = f"[SYSTEM JOB: REFACTOR & IMPROVE]\nTASK: You are an expert code reviewer and technical writer. Analyze the following snippet and rewrite it to improve its clarity, efficiency, and adherence to best practices. Respond ONLY with the raw, improved code/text. Do not add any explanations, conversational filler, or markdown code fences (```).\n\n--- SNIPPET TO IMPROVE ---\n{pasted_text_refactor}"
                         refactor_eng = st.session_state.get("harvest_engine_set", "gemini-2.5-pro") # Use a powerful model
                         refactor_client = get_llm_client(refactor_eng)
-                        response = refactor_client.models.generate_content(model=refactor_eng, contents=p_refactor,config={"temperature": temp_val if 'temp_val' in locals() else 0.7, "top_p": top_p_val if 'top_p_val' in locals() else 0.9})
+                        response = refactor_client.models.generate_content(model=refactor_eng, contents=p_refactor,config=role_gen_config("harvest", refactor_eng, temp_val if 'temp_val' in locals() else 0.7, top_p_val if 'top_p_val' in locals() else 0.9))
                         #actor)
                         st.session_state.refactor_proposal = response.text
    #                     st.rerun()
@@ -9145,7 +9522,17 @@ if prompt:
                     }
                     for m in history_to_send
                 ]
-                chat.append({"role": "user", "parts": [{"text": final_prompt}]})
+                current_turn_images = collect_current_turn_chat_images(_asset_dir, active_assets)
+                append_images_to_chat_turn(chat, final_prompt, current_turn_images, c_eng)
+                vision_eng, used_vision_fallback = (c_eng, False)
+                if current_turn_images:
+                    vision_eng, used_vision_fallback = vision_engine_for(c_eng)
+                    if used_vision_fallback:
+                        st.caption(
+                            f"{c_eng} cannot see images, so this turn used {vision_eng}."
+                        )
+                        c_eng = vision_eng
+                        chat_client = get_llm_client(c_eng)
 
                 current_temp_val = st.session_state.get('temp_val', 0.7)
                 current_top_p_val = st.session_state.get('top_p_val', 0.9)
@@ -9153,20 +9540,33 @@ if prompt:
                     set_shadow_debug_logs([
                         "🚦 Calling chat model…",
                         f"engine={c_eng}",
+                        f"images={len(current_turn_images)}",
                     ])
                     with st.spinner("Thinking..."):
-                        chat_config_kwargs = {
-                            "system_instruction": sys_instr,
-                            "temperature": current_temp_val,
-                            "top_p": current_top_p_val,
-                        }
-                        if not is_deepseek_engine(c_eng):
-                            chat_config_kwargs["tools"] = [google_search_tool]
-                        response = chat_client.models.generate_content(
-                            model=c_eng,
-                            contents=chat,
-                            config=types.GenerateContentConfig(**chat_config_kwargs)
-                        )
+                        if is_deepseek_engine(c_eng):
+                            response = chat_client.models.generate_content(
+                                model=c_eng,
+                                contents=chat,
+                                config=role_gen_config(
+                                    "chat",
+                                    c_eng,
+                                    current_temp_val,
+                                    current_top_p_val,
+                                    extra={"system_instruction": sys_instr},
+                                ),
+                            )
+                        else:
+                            chat_config_kwargs = {
+                                "system_instruction": sys_instr,
+                                "temperature": current_temp_val,
+                                "top_p": current_top_p_val,
+                                "tools": [google_search_tool],
+                            }
+                            response = chat_client.models.generate_content(
+                                model=c_eng,
+                                contents=chat,
+                                config=types.GenerateContentConfig(**chat_config_kwargs)
+                            )
 
                     st.session_state["harvest_in_progress"] = False
                     st.session_state.ai_response_generated_for_current_turn = True
@@ -9238,6 +9638,7 @@ if prompt:
                         st.session_state.pop("held_chat_prompt", None)
                     st.session_state.prompt_submit_in_flight = False
                     st.session_state.pop("_chat_submit_this_run", None)
+                    st.session_state.pop("pending_chat_images", None)
                     clear_pending_turn()
                     print(f"DEBUG: Appending model response. Current messages length: {len(st.session_state.messages)}")
 
@@ -9255,6 +9656,8 @@ if prompt:
                         "shadow_engine_set", "transcribe_engine_set",
                         "selected_lens_name", "temp_val", "top_p_val", "memory_depth_val",
                         "harvest_batch_size_val",
+                        "chat_reasoning_effort", "ingest_reasoning_effort",
+                        "harvest_reasoning_effort", "shadow_reasoning_effort",
                         "compaction_threshold", "last_harvest_message_index",
                         "review_mode_active", "auto_shadow_active",
                     ]
