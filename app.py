@@ -2241,12 +2241,38 @@ def qwen_api_model(engine_name):
         return QWEN_API_MODEL
     return name
 
+QWEN_CHAT_BASES = (
+    "https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1",
+    "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+)
+
+def qwen_chat_bases():
+    override = os.environ.get("DASHSCOPE_BASE_URL", "").strip()
+    if override:
+        return [override.rstrip("/")]
+    return list(QWEN_CHAT_BASES)
+
 def qwen_chat_url():
-    base = (
-        os.environ.get("DASHSCOPE_BASE_URL", "").strip()
-        or "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+    return qwen_chat_bases()[0] + "/chat/completions"
+
+def qwen_chat_urls():
+    return [base + "/chat/completions" for base in qwen_chat_bases()]
+
+def is_transient_qwen_network_error(exc):
+    text = str(exc or "")
+    markers = (
+        "SSLEOFError",
+        "SSLError",
+        "EOF occurred in violation of protocol",
+        "Max retries exceeded",
+        "Connection aborted",
+        "Connection reset",
+        "RemoteDisconnected",
+        "Read timed out",
+        "ConnectTimeout",
+        "ConnectionError",
     )
-    return base.rstrip("/") + "/chat/completions"
+    return any(marker in text for marker in markers)
 
 def is_gemma_engine(engine_name):
     return resolve_engine_name(engine_name).lower().startswith("gemma")
@@ -2365,6 +2391,13 @@ def format_chat_send_error(err_msg, engine_name=""):
                 "Wait a minute and send again, or switch Chat Engine."
             )
         return "AI rate limit reached. Please try again in a moment."
+    if is_transient_qwen_network_error(text) and (
+        is_qwen_engine(engine_name) or "dashscope" in text or "qwencloudapi" in text
+    ):
+        return (
+            "Qwen dropped the secure connection before a reply arrived. "
+            "Send again in a moment."
+        )
     return text
 
 def is_image_filename(name):
@@ -2677,6 +2710,61 @@ class DeepSeekCompatClient:
     def __init__(self, api_key):
         self.models = DeepSeekModels(api_key)
 
+def _qwen_message_text(message):
+    if not isinstance(message, dict):
+        return ""
+    text = (message.get("content") or "").strip()
+    if text:
+        return text
+    fallback = (message.get("reasoning_content") or message.get("reasoning") or "").strip()
+    if fallback:
+        print("WARNING: Qwen returned empty content; using reasoning_content as last resort.")
+    return fallback
+
+def _read_qwen_stream(response):
+    content_parts = []
+    reasoning_parts = []
+    for raw_line in response.iter_lines(decode_unicode=True):
+        if not raw_line:
+            continue
+        line = raw_line.strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if not data or data == "[DONE]":
+            if data == "[DONE]":
+                break
+            continue
+        try:
+            chunk = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        choices = chunk.get("choices") or []
+        if not choices:
+            continue
+        choice = choices[0] if isinstance(choices[0], dict) else {}
+        delta = choice.get("delta") or {}
+        message = choice.get("message") or {}
+        piece = delta.get("content") or message.get("content") or ""
+        if piece:
+            content_parts.append(piece)
+        reasoning_piece = (
+            delta.get("reasoning_content")
+            or delta.get("reasoning")
+            or message.get("reasoning_content")
+            or message.get("reasoning")
+            or ""
+        )
+        if reasoning_piece:
+            reasoning_parts.append(reasoning_piece)
+    text = "".join(content_parts).strip()
+    if text:
+        return text
+    fallback = "".join(reasoning_parts).strip()
+    if fallback:
+        print("WARNING: Qwen returned empty content; using reasoning_content as last resort.")
+    return fallback
+
 class QwenModels:
     def __init__(self, api_key):
         self.api_key = api_key
@@ -2693,7 +2781,7 @@ class QwenModels:
         payload = {
             "model": qwen_api_model(model),
             "messages": messages,
-            "stream": False,
+            "stream": True,
         }
         effort = coerce_thinking_level(reasoning_effort, "chat", QWEN_ENGINE_ID)
         if isinstance(config, dict) and not reasoning_effort:
@@ -2712,30 +2800,64 @@ class QwenModels:
         if max_output_tokens is not None:
             payload["max_tokens"] = max_output_tokens
 
-        response = requests.post(
-            qwen_chat_url(),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.api_key}",
-            },
-            json=payload,
-            timeout=300,
-        )
-        if response.status_code >= 400:
-            raise RuntimeError(f"Qwen API error {response.status_code}: {response.text}")
-
-        data = response.json()
-        try:
-            message = data["choices"][0]["message"]
-            text = (message.get("content") or "").strip()
-            if not text:
-                fallback = (message.get("reasoning_content") or message.get("reasoning") or "").strip()
-                if fallback:
-                    print("WARNING: Qwen returned empty content; using reasoning_content as last resort.")
-                    text = fallback
-        except (KeyError, IndexError, TypeError):
-            raise RuntimeError(f"Unexpected Qwen API response: {data}")
-        return _SimpleLLMResponse(text)
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+            "Connection": "close",
+        }
+        last_error = None
+        urls = qwen_chat_urls()
+        for url_index, url in enumerate(urls):
+            for attempt in range(3):
+                try:
+                    response = requests.post(
+                        url,
+                        headers=headers,
+                        json=payload,
+                        timeout=(20, 300),
+                        stream=True,
+                    )
+                    if response.status_code >= 400:
+                        body = response.text
+                        err = RuntimeError(f"Qwen API error {response.status_code}: {body}")
+                        # A region/host mismatch can 401 on one Qwen URL and succeed on the fallback.
+                        if response.status_code in {401, 403, 404} and url_index < len(urls) - 1:
+                            last_error = err
+                            break
+                        raise err
+                    content_type = (response.headers.get("Content-Type") or "").lower()
+                    if "application/json" in content_type and "event-stream" not in content_type:
+                        data = response.json()
+                        try:
+                            text = _qwen_message_text(data["choices"][0]["message"])
+                        except (KeyError, IndexError, TypeError):
+                            raise RuntimeError(f"Unexpected Qwen API response: {data}")
+                    else:
+                        text = _read_qwen_stream(response)
+                    if not text:
+                        raise RuntimeError("Qwen returned an empty reply.")
+                    return _SimpleLLMResponse(text)
+                except Exception as exc:
+                    last_error = exc
+                    retryable_host_miss = (
+                        isinstance(exc, RuntimeError)
+                        and str(exc).startswith(("Qwen API error 401", "Qwen API error 403", "Qwen API error 404"))
+                        and url_index < len(urls) - 1
+                    )
+                    if retryable_host_miss:
+                        break
+                    if not is_transient_qwen_network_error(exc) or attempt == 2:
+                        break
+                    time.sleep(1 + attempt)
+            if last_error and not is_transient_qwen_network_error(last_error) and not (
+                isinstance(last_error, RuntimeError)
+                and str(last_error).startswith(("Qwen API error 401", "Qwen API error 403", "Qwen API error 404"))
+                and url_index < len(urls) - 1
+            ):
+                raise last_error
+        if last_error:
+            raise last_error
+        raise RuntimeError("Qwen request failed.")
 
 class QwenCompatClient:
     def __init__(self, api_key):
