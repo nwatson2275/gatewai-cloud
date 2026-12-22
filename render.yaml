@@ -1,6 +1,6 @@
 # Gatewai cloud — Render Blueprint
 # Persistent disk at /var/data keeps Projects/ and System/ across deploys.
-# Set GEMINI_API_KEY, DEEPSEEK_API_KEY, and GATEWAI_PASSWORD in the Dashboard
+# Set GEMINI_API_KEY, DEEPSEEK_API_KEY, DASHSCOPE_API_KEY, and GATEWAI_PASSWORD in the Dashboard
 # (or approve_blueprint env prompts). Single instance only — SQLite is not multi-writer safe.
 
 services:
@@ -31,6 +31,8 @@ services:
       - key: GEMINI_API_KEY
         sync: false
       - key: DEEPSEEK_API_KEY
+        sync: false
+      - key: DASHSCOPE_API_KEY
         sync: false
       - key: GATEWAI_PASSWORD
         sync: false

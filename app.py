@@ -591,8 +591,23 @@ if 'deepseek_api_key' not in st.session_state:
     else:
         st.session_state.deepseek_api_key = ""
 
+if 'qwen_api_key' not in st.session_state:
+    env_qwen_key = os.environ.get("DASHSCOPE_API_KEY") or os.environ.get("QWEN_API_KEY")
+    secrets_qwen_key = ""
+    try:
+        secrets_qwen_key = st.secrets.get("DASHSCOPE_API_KEY", "") or st.secrets.get("QWEN_API_KEY", "")
+    except Exception:
+        secrets_qwen_key = ""
+
+    if env_qwen_key:
+        st.session_state.qwen_api_key = env_qwen_key
+    elif secrets_qwen_key:
+        st.session_state.qwen_api_key = secrets_qwen_key
+    else:
+        st.session_state.qwen_api_key = ""
+
 # This warning is now displayed at the top level if no key is present after all checks
-if not st.session_state.gemini_api_key and not st.session_state.deepseek_api_key:
+if not st.session_state.gemini_api_key and not st.session_state.deepseek_api_key and not st.session_state.qwen_api_key:
     st.warning("⚠️ No API Key provided. Some AI functionalities will be disabled.")
 
 # --- 1.1 UI & CSS (light theme: black text on white) ---
@@ -1855,6 +1870,8 @@ def _commit_staged_slot(slot_name, new_content_str):
         "compaction_threshold",
         "chat_reasoning_effort", "ingest_reasoning_effort",
         "harvest_reasoning_effort", "shadow_reasoning_effort",
+        "chat_thinking_level", "ingest_thinking_level",
+        "harvest_thinking_level", "shadow_thinking_level",
         "last_harvest_message_index", "review_mode_active", "auto_shadow_active",
     ]
     for key in config_keys:
@@ -2086,6 +2103,8 @@ def render_staging_area():
                     "compaction_threshold",
                     "chat_reasoning_effort", "ingest_reasoning_effort",
                     "harvest_reasoning_effort", "shadow_reasoning_effort",
+                    "chat_thinking_level", "ingest_thinking_level",
+                    "harvest_thinking_level", "shadow_thinking_level",
                     "last_harvest_message_index", "review_mode_active", "auto_shadow_active",
                 ]
                 for key in config_keys:
@@ -2148,12 +2167,43 @@ def render_folder_picker(key_prefix, current="", metadata=None, label="Folder"):
         return "set", ""
     return "set", choice
 
-# --- LLM PROVIDER ROUTING (Gemini + DeepSeek) ---
+# --- LLM PROVIDER ROUTING (Gemini + DeepSeek + Qwen) ---
 DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
 DEEPSEEK_VISION_MODEL = "deepseek-flash"
 DEEPSEEK_REASONING_OPTIONS = ["none", "low", "high", "max"]
 DEEPSEEK_REASONING_DEFAULTS = {
     "chat": "high",
+    "ingest": "low",
+    "harvest": "none",
+    "shadow": "low",
+}
+RETIRED_ENGINE_MAP = {
+    "gemini-2.5-pro": "gemini-3.8-flash",
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+    "gemini-2.0-flash": "gemini-3.5-flash-lite",
+}
+GEMINI_THINKING_OPTIONS = {
+    "gemini-3.8-flash": ["low", "medium", "high"],
+    "gemini-3.5-flash-lite": ["minimal", "low", "medium", "high"],
+    "gemini-3.1-pro-preview": ["low", "medium", "high"],
+    "gemma-4-31b-it": ["minimal", "high"],
+}
+GEMINI_THINKING_DEFAULTS = {
+    "chat": "medium",
+    "ingest": "low",
+    "harvest": "low",
+    "shadow": "low",
+}
+DEFAULT_CHAT_ENGINE = "gemini-3.8-flash"
+DEFAULT_INGEST_ENGINE = "gemini-3.8-flash"
+DEFAULT_HARVEST_ENGINE = "gemini-3.8-flash"
+DEFAULT_SHADOW_ENGINE = "gemini-2.5-flash-lite"
+DEFAULT_TRANSCRIBE_ENGINE = "gemini-2.5-flash-lite"
+QWEN_ENGINE_ID = "qwen3.8-flash-next"
+QWEN_API_MODEL = "qwen3.8-flash"
+QWEN_REASONING_OPTIONS = ["none", "low", "medium", "xhigh"]
+QWEN_REASONING_DEFAULTS = {
+    "chat": "xhigh",
     "ingest": "low",
     "harvest": "none",
     "shadow": "low",
@@ -2171,6 +2221,84 @@ CHAT_IMAGE_FILE_TYPES = ["png", "jpg", "jpeg", "webp", "gif"]
 
 def is_deepseek_engine(engine_name):
     return str(engine_name or "").lower().startswith("deepseek")
+
+def is_qwen_engine(engine_name):
+    name = str(engine_name or "").lower()
+    return name.startswith("qwen")
+
+def is_openai_compat_engine(engine_name):
+    return is_deepseek_engine(engine_name) or is_qwen_engine(engine_name)
+
+def resolve_engine_name(engine_name):
+    name = str(engine_name or "").strip()
+    if name.lower() in {"qwen3.8-flash", "qwen3.8-flash-next"}:
+        return QWEN_ENGINE_ID
+    return RETIRED_ENGINE_MAP.get(name, name)
+
+def qwen_api_model(engine_name):
+    name = resolve_engine_name(engine_name).lower()
+    if name in {QWEN_ENGINE_ID, QWEN_API_MODEL, "qwen3.8-flash-next"}:
+        return QWEN_API_MODEL
+    return name
+
+def qwen_chat_url():
+    base = (
+        os.environ.get("DASHSCOPE_BASE_URL", "").strip()
+        or "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+    )
+    return base.rstrip("/") + "/chat/completions"
+
+def is_gemma_engine(engine_name):
+    return resolve_engine_name(engine_name).lower().startswith("gemma")
+
+def thinking_levels_for(engine_name):
+    return GEMINI_THINKING_OPTIONS.get(resolve_engine_name(engine_name))
+
+def reasoning_options_for(engine_name):
+    if is_deepseek_engine(engine_name):
+        return DEEPSEEK_REASONING_OPTIONS
+    if is_qwen_engine(engine_name):
+        return QWEN_REASONING_OPTIONS
+    return thinking_levels_for(engine_name)
+
+def gemini_deprecates_sampling(engine_name):
+    name = resolve_engine_name(engine_name).lower()
+    return name.startswith("gemini-3") or name.startswith("gemini-4") or name.startswith("gemma-4")
+
+def default_thinking_level(role, engine_name):
+    if is_qwen_engine(engine_name):
+        return QWEN_REASONING_DEFAULTS.get(role, "medium")
+    options = thinking_levels_for(engine_name) or []
+    preferred = GEMINI_THINKING_DEFAULTS.get(role, "medium")
+    if preferred in options:
+        return preferred
+    if role in ("harvest", "shadow") and "minimal" in options:
+        return "minimal"
+    if "high" in options:
+        return "high"
+    return options[0] if options else preferred
+
+def coerce_thinking_level(value, role, engine_name):
+    options = reasoning_options_for(engine_name) or []
+    level = str(value or "").strip().lower()
+    if level in options:
+        return level
+    mapped = {
+        "none": "minimal" if "minimal" in options else ("none" if "none" in options else (options[0] if options else "low")),
+        "max": "xhigh" if "xhigh" in options else ("high" if "high" in options else (options[-1] if options else "high")),
+        "high": "xhigh" if "xhigh" in options and "high" not in options else "high",
+        "minimal": "none" if "none" in options and "minimal" not in options else ("minimal" if "minimal" in options else (options[0] if options else "low")),
+    }.get(level)
+    if mapped in options:
+        return mapped
+    return default_thinking_level(role, engine_name)
+
+def session_thinking_level(role, engine_name):
+    return coerce_thinking_level(
+        st.session_state.get(f"{role}_thinking_level"),
+        role,
+        engine_name,
+    )
 
 def is_image_filename(name):
     return os.path.splitext(str(name or "").lower())[1] in IMAGE_EXTENSIONS
@@ -2204,16 +2332,78 @@ def session_reasoning_effort(role):
     )
 
 def role_gen_config(role, engine_name, temperature=None, top_p=None, extra=None):
+    engine_name = resolve_engine_name(engine_name)
     cfg = {}
+    if extra:
+        cfg.update(extra)
+    if is_deepseek_engine(engine_name):
+        if temperature is not None:
+            cfg["temperature"] = temperature
+        if top_p is not None:
+            cfg["top_p"] = top_p
+        cfg["reasoning_effort"] = session_reasoning_effort(role)
+        return cfg
+    if is_qwen_engine(engine_name):
+        if temperature is not None:
+            cfg["temperature"] = temperature
+        if top_p is not None:
+            cfg["top_p"] = top_p
+        cfg["reasoning_effort"] = session_thinking_level(role, engine_name)
+        return cfg
+    if thinking_levels_for(engine_name):
+        cfg["thinking_config"] = {"thinking_level": session_thinking_level(role, engine_name)}
+        return cfg
     if temperature is not None:
         cfg["temperature"] = temperature
     if top_p is not None:
         cfg["top_p"] = top_p
-    if extra:
-        cfg.update(extra)
-    if is_deepseek_engine(engine_name):
-        cfg["reasoning_effort"] = session_reasoning_effort(role)
     return cfg
+
+def _config_as_dict(config):
+    if config is None:
+        return {}
+    if isinstance(config, dict):
+        return dict(config)
+    if hasattr(config, "model_dump"):
+        try:
+            dumped = config.model_dump(exclude_none=True)
+            if isinstance(dumped, dict):
+                return dumped
+        except Exception:
+            pass
+    cfg = {}
+    for key in (
+        "temperature", "top_p", "top_k", "system_instruction",
+        "max_output_tokens", "max_tokens", "tools", "thinking_config",
+    ):
+        value = getattr(config, key, None)
+        if value is not None:
+            cfg[key] = value
+    return cfg
+
+def normalize_gemini_generate_config(engine_name, config):
+    engine_name = resolve_engine_name(engine_name)
+    cfg = _config_as_dict(config)
+    levels = thinking_levels_for(engine_name)
+    thinking = cfg.get("thinking_config")
+    thinking_dict = thinking if isinstance(thinking, dict) else _config_as_dict(thinking) if thinking is not None else {}
+    if levels:
+        level = str(thinking_dict.get("thinking_level") or "").strip().lower()
+        if not level and thinking_dict.get("thinking_budget") == 0:
+            level = "minimal" if "minimal" in levels else levels[0]
+        if level:
+            if level not in levels:
+                level = "minimal" if level in ("none", "minimal") and "minimal" in levels else (
+                    levels[0] if level in ("none", "minimal", "low") else levels[-1]
+                )
+            cfg["thinking_config"] = {"thinking_level": level}
+        elif "thinking_config" in cfg:
+            cfg.pop("thinking_config", None)
+    if gemini_deprecates_sampling(engine_name):
+        cfg.pop("temperature", None)
+        cfg.pop("top_p", None)
+        cfg.pop("top_k", None)
+    return cfg or None
 
 def encode_image_data_url(data, mime):
     return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
@@ -2420,12 +2610,95 @@ class DeepSeekCompatClient:
     def __init__(self, api_key):
         self.models = DeepSeekModels(api_key)
 
+class QwenModels:
+    def __init__(self, api_key):
+        self.api_key = api_key
+
+    def generate_content(self, model, contents, config=None):
+        if not self.api_key:
+            raise ValueError("Qwen API key is missing. Add a DashScope key in the sidebar.")
+
+        messages = _contents_to_openai_messages(contents)
+        temperature, top_p, system_instruction, max_output_tokens, reasoning_effort = _extract_gen_config(config)
+        if system_instruction:
+            messages = [{"role": "system", "content": str(system_instruction)}] + messages
+
+        payload = {
+            "model": qwen_api_model(model),
+            "messages": messages,
+            "stream": False,
+        }
+        effort = coerce_thinking_level(reasoning_effort, "chat", QWEN_ENGINE_ID)
+        if isinstance(config, dict) and not reasoning_effort:
+            thinking = config.get("thinking_config") or {}
+            if isinstance(thinking, dict) and thinking.get("thinking_level"):
+                effort = coerce_thinking_level(thinking.get("thinking_level"), "chat", QWEN_ENGINE_ID)
+        if effort == "none":
+            payload["enable_thinking"] = False
+        else:
+            payload["enable_thinking"] = True
+            payload["reasoning_effort"] = effort
+        if temperature is not None:
+            payload["temperature"] = temperature
+        if top_p is not None:
+            payload["top_p"] = top_p
+        if max_output_tokens is not None:
+            payload["max_tokens"] = max_output_tokens
+
+        response = requests.post(
+            qwen_chat_url(),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.api_key}",
+            },
+            json=payload,
+            timeout=300,
+        )
+        if response.status_code >= 400:
+            raise RuntimeError(f"Qwen API error {response.status_code}: {response.text}")
+
+        data = response.json()
+        try:
+            message = data["choices"][0]["message"]
+            text = (message.get("content") or "").strip()
+            if not text:
+                fallback = (message.get("reasoning_content") or message.get("reasoning") or "").strip()
+                if fallback:
+                    print("WARNING: Qwen returned empty content; using reasoning_content as last resort.")
+                    text = fallback
+        except (KeyError, IndexError, TypeError):
+            raise RuntimeError(f"Unexpected Qwen API response: {data}")
+        return _SimpleLLMResponse(text)
+
+class QwenCompatClient:
+    def __init__(self, api_key):
+        self.models = QwenModels(api_key)
+
+class GeminiCompatModels:
+    def __init__(self, models):
+        self._models = models
+
+    def generate_content(self, model, contents, config=None):
+        model = resolve_engine_name(model)
+        config = normalize_gemini_generate_config(model, config)
+        return self._models.generate_content(model=model, contents=contents, config=config)
+
+    def __getattr__(self, name):
+        return getattr(self._models, name)
+
+class GeminiCompatClient:
+    def __init__(self, client):
+        self._client = client
+        self.models = GeminiCompatModels(client.models)
+
 def get_llm_client(engine_name, api_key=None):
-    """Return a client with .models.generate_content(...) for Gemini or DeepSeek."""
+    """Return a client with .models.generate_content(...) for Gemini, DeepSeek, or Qwen."""
     if is_deepseek_engine(engine_name):
         return DeepSeekCompatClient(st.session_state.get("deepseek_api_key", "") or "")
+    if is_qwen_engine(engine_name):
+        return QwenCompatClient(st.session_state.get("qwen_api_key", "") or "")
     key = api_key if api_key is not None else st.session_state.get("gemini_api_key", "")
-    return genai.Client(api_key=key)
+    return GeminiCompatClient(genai.Client(api_key=key))
 # --- END LLM PROVIDER ROUTING ---
 
 
@@ -2690,6 +2963,10 @@ ENGINE_ROOM_FIELDS = (
     ("ingest_reasoning_effort", "ingest_reasoning_effort"),
     ("harvest_reasoning_effort", "harvest_reasoning_effort"),
     ("shadow_reasoning_effort", "shadow_reasoning_effort"),
+    ("chat_thinking_level", "chat_thinking_level"),
+    ("ingest_thinking_level", "ingest_thinking_level"),
+    ("harvest_thinking_level", "harvest_thinking_level"),
+    ("shadow_thinking_level", "shadow_thinking_level"),
     ("memory_depth_val", "memory_depth"),
     ("harvest_batch_size_val", "harvest_batch_size"),
     ("compaction_threshold", "compaction_threshold"),
@@ -3787,11 +4064,11 @@ def save_project_state(state, name, silent=False):
 
         if not config_unreadable:
             config_data = {
-                "chat_engine": saved_config_value("chat_engine_set", "chat_engine", "gemini-2.5-flash-lite"),
-                "ingest_engine": saved_config_value("ingest_engine_set", "ingest_engine", "gemini-2.5-pro"),
-                "harvest_engine": saved_config_value("harvest_engine_set", "harvest_engine", "gemini-2.5-pro"),
-                "shadow_engine": saved_config_value("shadow_engine_set", "shadow_engine", "gemini-2.5-flash-lite"),
-                "transcribe_engine": saved_config_value("transcribe_engine_set", "transcribe_engine", "gemini-2.5-flash-lite"),
+                "chat_engine": resolve_engine_name(saved_config_value("chat_engine_set", "chat_engine", DEFAULT_CHAT_ENGINE)),
+                "ingest_engine": resolve_engine_name(saved_config_value("ingest_engine_set", "ingest_engine", DEFAULT_INGEST_ENGINE)),
+                "harvest_engine": resolve_engine_name(saved_config_value("harvest_engine_set", "harvest_engine", DEFAULT_HARVEST_ENGINE)),
+                "shadow_engine": resolve_engine_name(saved_config_value("shadow_engine_set", "shadow_engine", DEFAULT_SHADOW_ENGINE)),
+                "transcribe_engine": resolve_engine_name(saved_config_value("transcribe_engine_set", "transcribe_engine", DEFAULT_TRANSCRIBE_ENGINE)),
                 "domain_lens": saved_config_value("selected_lens_name", "domain_lens", "General"),
                 "temperature": saved_config_value("temp_val", "temperature", 0.7),
                 "top_p": saved_config_value("top_p_val", "top_p", 0.9),
@@ -3799,6 +4076,10 @@ def save_project_state(state, name, silent=False):
                 "ingest_reasoning_effort": saved_config_value("ingest_reasoning_effort", "ingest_reasoning_effort", "low"),
                 "harvest_reasoning_effort": saved_config_value("harvest_reasoning_effort", "harvest_reasoning_effort", "none"),
                 "shadow_reasoning_effort": saved_config_value("shadow_reasoning_effort", "shadow_reasoning_effort", "low"),
+                "chat_thinking_level": saved_config_value("chat_thinking_level", "chat_thinking_level", "medium"),
+                "ingest_thinking_level": saved_config_value("ingest_thinking_level", "ingest_thinking_level", "low"),
+                "harvest_thinking_level": saved_config_value("harvest_thinking_level", "harvest_thinking_level", "low"),
+                "shadow_thinking_level": saved_config_value("shadow_thinking_level", "shadow_thinking_level", "low"),
                 "memory_depth": saved_config_value("memory_depth_val", "memory_depth", 3),
                 "harvest_batch_size": saved_config_value("harvest_batch_size_val", "harvest_batch_size", 15),
                 "compaction_threshold": saved_config_value("compaction_threshold", "compaction_threshold", 50000),
@@ -4009,7 +4290,7 @@ def describe_image_for_memory(image_payload, engine_name, temperature=0.7, top_p
         "Include visible text, labels, diagrams, UI details, and other notable information. "
         "Return plain markdown with no preamble."
     )
-    if is_deepseek_engine(vision_eng):
+    if is_openai_compat_engine(vision_eng):
         contents = [{
             "role": "user",
             "parts": [
@@ -4023,8 +4304,8 @@ def describe_image_for_memory(image_payload, engine_name, temperature=0.7, top_p
             types.Part.from_bytes(data=image_payload["data"], mime_type=image_payload["mime"]),
             prompt,
         ]
-        cfg = {"temperature": temperature, "top_p": top_p}
-    text = client.models.generate_content(model=vision_eng, contents=contents, config=cfg).text
+        cfg = role_gen_config("ingest", vision_eng, temperature, top_p)
+    text = extract_llm_text(client.models.generate_content(model=vision_eng, contents=contents, config=cfg))
     return (text or "").strip(), used_fallback, vision_eng
 
 def collect_current_turn_chat_images(asset_dir, selected_assets):
@@ -4046,7 +4327,7 @@ def collect_current_turn_chat_images(asset_dir, selected_assets):
 def append_images_to_chat_turn(chat, prompt_text, images, engine_name):
     parts = [{"text": prompt_text}]
     if images:
-        if is_deepseek_engine(engine_name):
+        if is_openai_compat_engine(engine_name):
             for img in images:
                 parts.append({
                     "inline_data": {
@@ -4362,30 +4643,40 @@ def extract_llm_text(resp):
         if not parts:
             continue
         for part in parts:
+            if getattr(part, "thought", False):
+                continue
             part_text = getattr(part, "text", None)
             if part_text:
                 chunks.append(str(part_text))
     return "\n".join(chunks).strip()
 
 def transcribe_chat_audio(audio_file, engine_name="gemini-2.5-flash-lite"):
-    """Turn a chat-input recording into editable text. Gemini only — DeepSeek has no STT."""
+    """Turn a chat-input recording into editable text. Gemini only — DeepSeek, Qwen, and Gemma have no STT."""
     if audio_file is None:
         return ""
     data = audio_file.getvalue() if hasattr(audio_file, "getvalue") else audio_file.read()
     if not data:
         return ""
     mime = getattr(audio_file, "type", None) or "audio/wav"
-    if is_deepseek_engine(engine_name):
-        engine_name = "gemini-2.5-flash"
+    if is_deepseek_engine(engine_name) or is_qwen_engine(engine_name) or is_gemma_engine(engine_name):
+        engine_name = DEFAULT_TRANSCRIBE_ENGINE
+    engine_name = resolve_engine_name(engine_name)
     client = get_llm_client(engine_name)
     prompt = [
         types.Part.from_bytes(data=data, mime_type=mime),
         "Transcribe the spoken words exactly. Return only the transcript, with no quotes or commentary.",
     ]
-    configs = [
-        {"temperature": 0.1, "thinking_config": {"thinking_budget": 0}},
-        {"temperature": 0.1},
-    ]
+    if thinking_levels_for(engine_name):
+        low_level = "minimal" if "minimal" in thinking_levels_for(engine_name) else "low"
+        configs = [
+            {"thinking_config": {"thinking_level": low_level}},
+            {},
+        ]
+    else:
+        configs = [
+            {"temperature": 0.1, "thinking_config": {"thinking_budget": 0}},
+            {"temperature": 0.1},
+        ]
     last_err = None
     for config in configs:
         try:
@@ -4404,17 +4695,25 @@ def request_harvest_json(client, engine_name, prompt, temperature=0.7, top_p=0.9
         resp = client.models.generate_content(model=engine_name, contents=prompt, config=config)
         return extract_llm_text(resp)
 
-    base_config = {
-        "temperature": temperature,
-        "top_p": top_p,
-        "max_output_tokens": 65536,
-    }
-    if is_deepseek_engine(engine_name):
-        base_config["reasoning_effort"] = session_reasoning_effort("harvest")
+    engine_name = resolve_engine_name(engine_name)
+    base_config = role_gen_config(
+        "harvest",
+        engine_name,
+        temperature,
+        top_p,
+        extra={"max_output_tokens": 65536},
+    )
     text_resp = ""
     last_err = None
     attempts = [base_config]
-    if not is_deepseek_engine(engine_name):
+    if is_qwen_engine(engine_name):
+        if session_thinking_level("harvest", engine_name) != "none":
+            attempts = [base_config, {**base_config, "reasoning_effort": "none"}]
+    elif thinking_levels_for(engine_name):
+        low_level = "minimal" if "minimal" in thinking_levels_for(engine_name) else "low"
+        if session_thinking_level("harvest", engine_name) != low_level:
+            attempts = [base_config, {**base_config, "thinking_config": {"thinking_level": low_level}}]
+    elif not is_deepseek_engine(engine_name):
         attempts = [{**base_config, "thinking_config": {"thinking_budget": 0}}, base_config]
     for config in attempts:
         try:
@@ -5671,7 +5970,7 @@ def run_shadow_dispatcher(history_list, current_state, loaded_metadata, domain_c
     logs.append(f"🕵️ Shadow: Started using {engine_name}")
 
     def safe_read(response):
-        try: return response.text
+        try: return extract_llm_text(response)
         except: return ""
     # 1. FETCH DYNAMIC INVENTORY
     available_slots = list(current_state.keys())
@@ -6057,11 +6356,11 @@ if st.session_state.loaded_project != st.session_state.active_project:
     # 2. Restore Config State
     if "config" in state:
         cfg = state["config"]
-        st.session_state.chat_engine_set = cfg.get("chat_engine", "gemini-2.5-flash")
-        st.session_state.ingest_engine_set = cfg.get("ingest_engine", "gemini-2.5-pro")
-        st.session_state.harvest_engine_set = cfg.get("harvest_engine", "gemini-2.5-pro")
-        st.session_state.shadow_engine_set = cfg.get("shadow_engine", "gemini-2.5-flash-lite")
-        st.session_state.transcribe_engine_set = cfg.get("transcribe_engine", "gemini-2.5-flash-lite")
+        st.session_state.chat_engine_set = resolve_engine_name(cfg.get("chat_engine", DEFAULT_CHAT_ENGINE))
+        st.session_state.ingest_engine_set = resolve_engine_name(cfg.get("ingest_engine", DEFAULT_INGEST_ENGINE))
+        st.session_state.harvest_engine_set = resolve_engine_name(cfg.get("harvest_engine", DEFAULT_HARVEST_ENGINE))
+        st.session_state.shadow_engine_set = resolve_engine_name(cfg.get("shadow_engine", DEFAULT_SHADOW_ENGINE))
+        st.session_state.transcribe_engine_set = resolve_engine_name(cfg.get("transcribe_engine", DEFAULT_TRANSCRIBE_ENGINE))
 
         # --- CRITICAL FIX: Ensure selected_lens_name is always a string ---
         loaded_lens = cfg.get("domain_lens", "General")
@@ -6085,6 +6384,10 @@ if st.session_state.loaded_project != st.session_state.active_project:
         st.session_state.ingest_reasoning_effort = coerce_reasoning_effort(cfg.get("ingest_reasoning_effort"), "ingest")
         st.session_state.harvest_reasoning_effort = coerce_reasoning_effort(cfg.get("harvest_reasoning_effort"), "harvest")
         st.session_state.shadow_reasoning_effort = coerce_reasoning_effort(cfg.get("shadow_reasoning_effort"), "shadow")
+        st.session_state.chat_thinking_level = coerce_thinking_level(cfg.get("chat_thinking_level"), "chat", st.session_state.chat_engine_set)
+        st.session_state.ingest_thinking_level = coerce_thinking_level(cfg.get("ingest_thinking_level"), "ingest", st.session_state.ingest_engine_set)
+        st.session_state.harvest_thinking_level = coerce_thinking_level(cfg.get("harvest_thinking_level"), "harvest", st.session_state.harvest_engine_set)
+        st.session_state.shadow_thinking_level = coerce_thinking_level(cfg.get("shadow_thinking_level"), "shadow", st.session_state.shadow_engine_set)
         st.session_state.memory_depth_val = cfg.get("memory_depth", 3)
         st.session_state.harvest_batch_size_val = int(cfg.get("harvest_batch_size", 15) or 15)
         st.session_state.compaction_threshold = cfg.get("compaction_threshold", 50000)
@@ -6668,6 +6971,16 @@ with st.sidebar:
     if user_ds_key and user_ds_key != st.session_state.deepseek_api_key:
         st.session_state.deepseek_api_key = user_ds_key
 
+    user_qwen_key = st.text_input(
+        "Qwen API Key:",
+        type="password",
+        value=st.session_state.qwen_api_key,
+        key="qwen_api_key_input_sidebar",
+        help="DashScope / QwenCloud key from home.qwencloud.com or Alibaba Cloud Model Studio.",
+    )
+    if user_qwen_key and user_qwen_key != st.session_state.qwen_api_key:
+        st.session_state.qwen_api_key = user_qwen_key
+
     st.header("🎮 Control Center")
     tab_desk, tab_manager, tab_config, tab_help = st.tabs(["🛠️ Desk", "📂 Manager", "⚙️ Config", "❓ Help"])
     # --- TAB 1: THE DESK (Operations) ---
@@ -6682,8 +6995,8 @@ with st.sidebar:
 
         # 2. TELEMETRY
         st.markdown('<div class="section-header">⛽ ROLE TELEMETRY</div>', unsafe_allow_html=True)
-        curr_chat = st.session_state.get('chat_engine_set', 'gemini-2.5-flash')
-        curr_ingest = st.session_state.get('ingest_engine_set', 'gemini-2.5-pro')
+        curr_chat = st.session_state.get('chat_engine_set', DEFAULT_CHAT_ENGINE)
+        curr_ingest = st.session_state.get('ingest_engine_set', 'gemini-3.8-flash')
         curr_shadow = st.session_state.get('shadow_engine_set', 'gemini-2.5-flash-lite')
 
         def draw_gauge(role_name, model_name, current_count):
@@ -6783,7 +7096,7 @@ with st.sidebar:
 
                                 raw_asset_content = get_asset_content(sel_assets, asset_dir)
                                 image_payloads = collect_image_payloads_from_assets(sel_assets, asset_dir)
-                                w_eng = st.session_state.get('ingest_engine_set', 'gemini-2.5-pro')
+                                w_eng = st.session_state.get('ingest_engine_set', 'gemini-3.8-flash')
                                 ingest_client = get_llm_client(w_eng)
                                 ingest_temp = st.session_state.get('temp_val', 0.7)
                                 ingest_top_p = st.session_state.get('top_p_val', 0.9)
@@ -6825,11 +7138,11 @@ with st.sidebar:
                                     6. **CONCISENESS:** While preserving critical details, strive for conciseness where appropriate, but prioritize completeness of foundational information over brevity.
                                     6. **OUTPUT:** Provide the complete, updated MI_Master_Record content. Do not include any conversational filler or extra markdown fences. Do not include GATEWAI SYSTEM IDENTITY or PROJECT STATUS.
                                     """
-                                    return ingest_client.models.generate_content(
+                                    return extract_llm_text(ingest_client.models.generate_content(
                                         model=w_eng,
                                         contents=p_record,
                                         config=role_gen_config("ingest", w_eng, ingest_temp, ingest_top_p),
-                                    ).text
+                                    ))
 
                                 step = 0
                                 for i, chunk in enumerate(chunks):
@@ -6873,7 +7186,7 @@ with st.sidebar:
                                     p_frontier = f"[SYSTEM JOB: GAP ANALYSIS]\nAnalyze the complete document below to identify new 'Active Risks', 'Strategic Unknowns', or 'Key Open Questions'.\n\nDOCUMENT:\n{new_mr_content}\n\nCURRENT FRONTIER:\n{st.session_state.get('MC_Frontier','')}"
                                     #st.session_state.MC_Frontier = read_model.generate_content(p_frontier).text
                                     #st.session_state.MC_Frontier = read_model.generate_content(p_frontier).text # REMOVE THIS LINE
-                                    frontier_text = ingest_client.models.generate_content(model=w_eng, contents=p_frontier, config=role_gen_config("ingest", w_eng, ingest_temp, ingest_top_p)).text
+                                    frontier_text = extract_llm_text(ingest_client.models.generate_content(model=w_eng, contents=p_frontier, config=role_gen_config("ingest", w_eng, ingest_temp, ingest_top_p)))
                                     if "pending_updates" not in st.session_state:
                                         st.session_state.pending_updates = {}
                                     st.session_state.pending_updates["MC_Frontier"] = frontier_text # STAGE UPDATE
@@ -6923,7 +7236,7 @@ with st.sidebar:
                                         data, mime, filename = read_image_bytes(asset_path, asset_name)
                                         content, used_fallback, vision_eng = describe_image_for_memory(
                                             {"name": filename, "mime": mime, "data": data},
-                                            st.session_state.get("ingest_engine_set", "gemini-2.5-pro"),
+                                            st.session_state.get("ingest_engine_set", "gemini-3.8-flash"),
                                             st.session_state.get("temp_val", 0.7),
                                             st.session_state.get("top_p_val", 0.9),
                                         )
@@ -7073,7 +7386,7 @@ with st.sidebar:
 
                     harvest_stats["chunks"] = len(history_chunks)
                     harvest_stats["log"] = []
-                    h_eng = st.session_state.get('harvest_engine_set', 'gemini-2.5-pro')
+                    h_eng = st.session_state.get('harvest_engine_set', 'gemini-3.8-flash')
                     harvest_client = get_llm_client(h_eng)
                     meta_map = st.session_state.get("loaded_slots_metadata") or {}
                     is_distributed = meta_map.get('MI_Master_Record', {}).get('is_distributed', False)
@@ -7399,8 +7712,9 @@ with st.sidebar:
                         report_harvest_error(
                             f"{harvest_stats['empty_replies']} of {harvest_stats['chunks']} chunks returned no JSON",
                             "The harvest model came back empty on those chunks (common when a reasoning/thinking model spends the whole token budget before writing JSON). "
-                            "Successful chunks are staged. Approve them, then run Harvest again — or set Harvest Engine to gemini-2.5-flash / deepseek-flash. "
-                            "If Harvest is on DeepSeek, keep Harvest reasoning at none unless the JSON is valid but too thin.",
+                            "Successful chunks are staged. Approve them, then run Harvest again — or set Harvest Engine to gemini-3.5-flash-lite / deepseek-flash. "
+                            "If Harvest is on DeepSeek or Qwen, keep Harvest reasoning at none unless the JSON is valid but too thin. "
+                            "If Harvest is on Gemini 3 or Gemma, keep Harvest thinking level low unless the JSON is valid but too thin.",
                         )
 
                     # Stage first so a later save cannot discard the harvest.
@@ -7482,6 +7796,8 @@ with st.sidebar:
                                 "compaction_threshold",
                                 "chat_reasoning_effort", "ingest_reasoning_effort",
                                 "harvest_reasoning_effort", "shadow_reasoning_effort",
+                                "chat_thinking_level", "ingest_thinking_level",
+                                "harvest_thinking_level", "shadow_thinking_level",
                                 "last_harvest_message_index", "review_mode_active", "auto_shadow_active"]
                     for key in config_keys:
                         save_state_dict[key] = st.session_state.get(key)
@@ -7557,7 +7873,7 @@ with st.sidebar:
         with col_act2:
             if st.button("⚡ Spark Insight", use_container_width=True): # Add use_container_width for consistency
                 try:
-                    c_eng = st.session_state.get('chat_engine_set', 'gemini-2.5-flash')
+                    c_eng = st.session_state.get('chat_engine_set', DEFAULT_CHAT_ENGINE)
                     st.session_state.role_stats["chat"] += 1
                     with st.spinner("Connecting dots..."):
                         spark_client = get_llm_client(c_eng)
@@ -7566,7 +7882,7 @@ with st.sidebar:
                         resp = spark_client.models.generate_content(model=c_eng,contents =p,config=role_gen_config("chat", c_eng, temp_val if 'temp_val' in locals() else 0.7, top_p_val if 'top_p_val' in locals() else 0.9))
     #                    resp = spark_model.generate_content(p)
                         st.session_state.messages.append(
-                            make_chat_message("model", f"⚡ **SPARK:**\n{resp.text}")
+                            make_chat_message("model", f"⚡ **SPARK:**\n{extract_llm_text(resp)}")
                         )
                         st.rerun()
                 except Exception as e: st.error(f"Spark Error: {e}")
@@ -7813,6 +8129,10 @@ with st.sidebar:
             save_state_dict["ingest_reasoning_effort"] = st.session_state.get("ingest_reasoning_effort", "low")
             save_state_dict["harvest_reasoning_effort"] = st.session_state.get("harvest_reasoning_effort", "none")
             save_state_dict["shadow_reasoning_effort"] = st.session_state.get("shadow_reasoning_effort", "low")
+            save_state_dict["chat_thinking_level"] = st.session_state.get("chat_thinking_level", "medium")
+            save_state_dict["ingest_thinking_level"] = st.session_state.get("ingest_thinking_level", "low")
+            save_state_dict["harvest_thinking_level"] = st.session_state.get("harvest_thinking_level", "low")
+            save_state_dict["shadow_thinking_level"] = st.session_state.get("shadow_thinking_level", "low")
             save_state_dict["memory_depth_val"] = st.session_state.get('memory_depth_val', 3) # <--- ADD THIS LINE
             save_state_dict["harvest_batch_size_val"] = st.session_state.get('harvest_batch_size_val', 15)
             save_state_dict["compaction_threshold"] = st.session_state.get('compaction_threshold', 50000)
@@ -8017,6 +8337,8 @@ with st.sidebar:
                            "compaction_threshold",
                            "chat_reasoning_effort", "ingest_reasoning_effort",
                            "harvest_reasoning_effort", "shadow_reasoning_effort",
+                           "chat_thinking_level", "ingest_thinking_level",
+                           "harvest_thinking_level", "shadow_thinking_level",
                            "last_harvest_message_index", "review_mode_active", "auto_shadow_active"] # ADD THIS KEY
             for key in config_keys:
                 save_state_dict[key] = st.session_state.get(key) # Ensure it's pulled from session_state
@@ -8235,13 +8557,14 @@ with st.sidebar:
 
         # 1. MODEL DEFINITIONS
         model_options = [
-            "gemini-2.0-flash",
             "gemini-2.5-flash-lite",
-            "gemini-2.5-flash",
-            "gemini-2.5-pro",
+            "gemini-3.5-flash-lite",
+            "gemini-3.8-flash",
             "gemini-3.1-pro-preview",
+            "gemma-4-31b-it",
             "deepseek-flash",
             "deepseek-v4-pro",
+            "qwen3.8-flash-next",
         ]
 
         # 2. LENS PARAMETER MAP (Auto-Tune Logic)
@@ -8254,6 +8577,8 @@ with st.sidebar:
         }
 
         def coerce_choice(options, value, fallback):
+            value = resolve_engine_name(value) if isinstance(value, str) else value
+            fallback = resolve_engine_name(fallback) if isinstance(fallback, str) else fallback
             if value in options:
                 return value
             if fallback in options:
@@ -8293,7 +8618,7 @@ with st.sidebar:
 
         # Each project has its own menus. A shared menu was keeping one project's
         # engines and sometimes writing the built-in defaults over the saved ones.
-        chat_engine = bind_choice("chat_engine_set", model_options, "gemini-2.5-flash", "Chat Engine:")
+        chat_engine = bind_choice("chat_engine_set", model_options, DEFAULT_CHAT_ENGINE, "Chat Engine:")
         if is_deepseek_engine(chat_engine):
             bind_choice(
                 "chat_reasoning_effort",
@@ -8302,7 +8627,23 @@ with st.sidebar:
                 "Chat DeepSeek reasoning:",
                 "none disables thinking. high is the DeepSeek default.",
             )
-        ingest_engine = bind_choice("ingest_engine_set", model_options, "gemini-2.5-pro", "Ingest Engine (Files):", "For reading PDFs/Docs")
+        elif is_qwen_engine(chat_engine):
+            bind_choice(
+                "chat_thinking_level",
+                QWEN_REASONING_OPTIONS,
+                default_thinking_level("chat", chat_engine),
+                "Chat Qwen reasoning:",
+                "none disables thinking. xhigh is the Qwen3.8 Flash default.",
+            )
+        elif thinking_levels_for(chat_engine):
+            bind_choice(
+                "chat_thinking_level",
+                thinking_levels_for(chat_engine),
+                default_thinking_level("chat", chat_engine),
+                "Chat thinking level:",
+                "Gemini 3.8 Flash default is medium. Gemma uses minimal (off) or high (on).",
+            )
+        ingest_engine = bind_choice("ingest_engine_set", model_options, DEFAULT_INGEST_ENGINE, "Ingest Engine (Files):", "For reading PDFs/Docs")
         if is_deepseek_engine(ingest_engine):
             bind_choice(
                 "ingest_reasoning_effort",
@@ -8311,7 +8652,23 @@ with st.sidebar:
                 "Ingest DeepSeek reasoning:",
                 "low is usually enough for Deep Read. none is fastest.",
             )
-        harvest_engine = bind_choice("harvest_engine_set", model_options, "gemini-2.5-pro", "Harvest Engine (Sync):", "For compiling Master Record")
+        elif is_qwen_engine(ingest_engine):
+            bind_choice(
+                "ingest_thinking_level",
+                QWEN_REASONING_OPTIONS,
+                default_thinking_level("ingest", ingest_engine),
+                "Ingest Qwen reasoning:",
+                "low is usually enough for Deep Read. none is fastest.",
+            )
+        elif thinking_levels_for(ingest_engine):
+            bind_choice(
+                "ingest_thinking_level",
+                thinking_levels_for(ingest_engine),
+                default_thinking_level("ingest", ingest_engine),
+                "Ingest thinking level:",
+                "low is usually enough for Deep Read.",
+            )
+        harvest_engine = bind_choice("harvest_engine_set", model_options, DEFAULT_HARVEST_ENGINE, "Harvest Engine (Sync):", "For compiling Master Record")
         if is_deepseek_engine(harvest_engine):
             bind_choice(
                 "harvest_reasoning_effort",
@@ -8320,8 +8677,24 @@ with st.sidebar:
                 "Harvest DeepSeek reasoning:",
                 "none keeps Harvest JSON reliable. Raise only if merges look too thin.",
             )
-        st.caption("ℹ️ *Recommend 'Pro' for Harvest. Quality > Speed.*")
-        shadow_engine = bind_choice("shadow_engine_set", model_options, "gemini-2.5-flash-lite", "Shadow Engine (Background):", "For quick triage")
+        elif is_qwen_engine(harvest_engine):
+            bind_choice(
+                "harvest_thinking_level",
+                QWEN_REASONING_OPTIONS,
+                default_thinking_level("harvest", harvest_engine),
+                "Harvest Qwen reasoning:",
+                "none keeps Harvest JSON reliable. Raise only if merges look too thin.",
+            )
+        elif thinking_levels_for(harvest_engine):
+            bind_choice(
+                "harvest_thinking_level",
+                thinking_levels_for(harvest_engine),
+                default_thinking_level("harvest", harvest_engine),
+                "Harvest thinking level:",
+                "low keeps Harvest JSON reliable. Raise only if merges look too thin.",
+            )
+        st.caption("ℹ️ *Recommend Gemini 3.8 Flash for Harvest. Quality > Speed.*")
+        shadow_engine = bind_choice("shadow_engine_set", model_options, DEFAULT_SHADOW_ENGINE, "Shadow Engine (Background):", "For quick triage")
         if is_deepseek_engine(shadow_engine):
             bind_choice(
                 "shadow_reasoning_effort",
@@ -8330,22 +8703,45 @@ with st.sidebar:
                 "Shadow DeepSeek reasoning:",
                 "low keeps background triage faster. none disables thinking.",
             )
+        elif is_qwen_engine(shadow_engine):
+            bind_choice(
+                "shadow_thinking_level",
+                QWEN_REASONING_OPTIONS,
+                default_thinking_level("shadow", shadow_engine),
+                "Shadow Qwen reasoning:",
+                "low keeps background triage faster. none disables thinking.",
+            )
+        elif thinking_levels_for(shadow_engine):
+            bind_choice(
+                "shadow_thinking_level",
+                thinking_levels_for(shadow_engine),
+                default_thinking_level("shadow", shadow_engine),
+                "Shadow thinking level:",
+                "low keeps background triage faster.",
+            )
 
-        transcribe_options = [m for m in model_options if not is_deepseek_engine(m)]
+        transcribe_options = [m for m in model_options if not is_deepseek_engine(m) and not is_qwen_engine(m) and not is_gemma_engine(m)]
         transcribe_engine = bind_choice(
             "transcribe_engine_set",
             transcribe_options,
-            "gemini-2.5-flash-lite",
+            DEFAULT_TRANSCRIBE_ENGINE,
             "Transcription Engine (Dictation):",
-            "Speech-to-text for the chat mic. Gemini only — DeepSeek cannot transcribe audio.",
+            "Speech-to-text for the chat mic. Gemini only — DeepSeek, Qwen, and Gemma are not used for dictation.",
         )
         st.caption("ℹ️ Dictation is Gemini-only. Flash-Lite is usually enough.")
+        st.caption("ℹ️ Gemini 2.5 Pro now routes to Gemini 3.8 Flash. Gemini 2.5 Flash routes to Gemini 3.5 Flash-Lite. Saved projects remap automatically.")
 
         selected_engines = [chat_engine, ingest_engine, harvest_engine, shadow_engine]
         if any(is_deepseek_engine(eng) for eng in selected_engines):
             st.caption("ℹ️ DeepSeek engines use the DeepSeek API key in the sidebar. Google Search grounding stays Gemini-only. Thinking mode ignores Temperature; top_p is constrained by DeepSeek.")
             if not st.session_state.get("deepseek_api_key"):
                 st.warning("DeepSeek is selected, but no DeepSeek API key is set.")
+        if any(is_qwen_engine(eng) for eng in selected_engines):
+            st.caption("ℹ️ Qwen3.8-Flash-Next uses the Qwen API key in the sidebar and is called as qwen3.8-flash. Google Search grounding stays Gemini-only. Thinking defaults to xhigh; none disables thinking.")
+            if not st.session_state.get("qwen_api_key"):
+                st.warning("Qwen is selected, but no Qwen API key is set.")
+        if any(thinking_levels_for(eng) or gemini_deprecates_sampling(eng) for eng in selected_engines):
+            st.caption("ℹ️ Gemini 3 and Gemma ignore Temperature and top_p. Use the thinking level for that role instead.")
 
         # --- DOMAIN LENS (With Auto-Tune) ---
         domain_files = [f.replace(".txt", "") for f in os.listdir(DOMAINS_DIR) if f.endswith(".txt")]
@@ -8512,34 +8908,23 @@ with st.sidebar:
 
             # AI call for help
             try:
-                help_engine = st.session_state.get('chat_engine_set', 'gemini-2.5-flash-lite') # Use the chat engine for help
+                help_engine = resolve_engine_name(st.session_state.get('chat_engine_set', DEFAULT_CHAT_ENGINE))
                 help_ai_client = get_llm_client(help_engine)
 
                 help_contents = help_history_for_ai + [{"role": "user", "parts": [{"text": help_prompt}]}]
-                if is_deepseek_engine(help_engine):
-                    help_response = help_ai_client.models.generate_content(
-                        model=help_engine,
-                        contents=help_contents,
-                        config=role_gen_config(
-                            "chat",
-                            help_engine,
-                            0.5,
-                            0.9,
-                            extra={"system_instruction": help_sys_instr + "\n\n" + help_context},
-                        ),
-                    )
-                else:
-                    help_response = help_ai_client.models.generate_content(
-                        model=help_engine,
-                        contents=help_contents,
-                        config=types.GenerateContentConfig(
-                            system_instruction=help_sys_instr + "\n\n" + help_context, # Combine system instruction with context
-                            temperature=0.5, # Keep help responses factual and less creative
-                            top_p=0.9
-                        )
-                    )
+                help_response = help_ai_client.models.generate_content(
+                    model=help_engine,
+                    contents=help_contents,
+                    config=role_gen_config(
+                        "chat",
+                        help_engine,
+                        0.5,
+                        0.9,
+                        extra={"system_instruction": help_sys_instr + "\n\n" + help_context},
+                    ),
+                )
 
-                help_ai_response_text = help_response.text.strip()
+                help_ai_response_text = extract_llm_text(help_response)
                 st.session_state.help_messages.append({"role": "model", "content": help_ai_response_text})
 
             except Exception as e:
@@ -8595,7 +8980,7 @@ if st.session_state.get('compaction_choice_required', False):
                         # 1. Get content and configure AI
                         full_content = st.session_state.get('MI_Master_Record', '')
                         project_status = st.session_state.get('MI_Project_Status', '')
-                        compact_eng = st.session_state.get("harvest_engine_set", "gemini-2.5-pro")
+                        compact_eng = st.session_state.get("harvest_engine_set", "gemini-3.8-flash")
                         compact_client = get_llm_client(compact_eng)
                         
                         # 2. Create the prompt
@@ -8613,7 +8998,7 @@ if st.session_state.get('compaction_choice_required', False):
 
                         # 3. Get AI response
                         response = compact_client.models.generate_content(model=compact_eng, contents=p_summarize,config=role_gen_config("harvest", compact_eng, temp_val if 'temp_val' in locals() else 0.7, top_p_val if 'top_p_val' in locals() else 0.9))
-                        summary_text = response.text
+                        summary_text = extract_llm_text(response)
 
                         # 4. Queue the proposal for the Staging Area
                         if "pending_updates" not in st.session_state:
@@ -8634,7 +9019,7 @@ if st.session_state.get('compaction_choice_required', False):
                         # 1. Get content and configure AI
                         full_content = st.session_state.get('MI_Master_Record', '')
                         project_status = st.session_state.get('MI_Project_Status', '')
-                        compact_eng = st.session_state.get("harvest_engine_set", "gemini-2.5-pro")
+                        compact_eng = st.session_state.get("harvest_engine_set", "gemini-3.8-flash")
                         compact_client = get_llm_client(compact_eng)
 
                         # 2. Create the new JSON-based prompt
@@ -8674,7 +9059,7 @@ if st.session_state.get('compaction_choice_required', False):
 
                         # 3. Get AI response
                         response = compact_client.models.generate_content(model=compact_eng, contents=p_refactor,config=role_gen_config("harvest", compact_eng, temp_val if 'temp_val' in locals() else 0.7, top_p_val if 'top_p_val' in locals() else 0.9))
-                        refactor_plan_text = response.text.strip()
+                        refactor_plan_text = extract_llm_text(response)
                         # Step 1: More robustly find the JSON block within the AI's response.
                         # Prioritize code fences, then a standalone JSON object.
                         json_str_to_parse = ""
@@ -9160,10 +9545,10 @@ else:
                 if pasted_text.strip():
                     with st.spinner("AI is analyzing the selection..."):
                         p_explain = f"[SYSTEM JOB: EXPLAIN CODE SNIPPET]\nTASK: Provide a clear and concise explanation of the following code/text snippet.\n\n--- SNIPPET TO EXPLAIN ---\n```\n{pasted_text}\n```"
-                        explain_eng = st.session_state.get("chat_engine_set", "gemini-2.5-flash")
+                        explain_eng = st.session_state.get("chat_engine_set", DEFAULT_CHAT_ENGINE)
                         explain_client = get_llm_client(explain_eng)
                         response = explain_client.models.generate_content(model=explain_eng, contents=p_explain,config=role_gen_config("chat", explain_eng, temp_val if 'temp_val' in locals() else 0.7, top_p_val if 'top_p_val' in locals() else 0.9))
-                        st.session_state.explain_text = response.text
+                        st.session_state.explain_text = extract_llm_text(response)
                         if st.session_state.explain_text:
                             st.markdown("---")
                             st.subheader("🔍 Explanation...")
@@ -9193,11 +9578,11 @@ else:
                     st.session_state.original_for_refactor = pasted_text_refactor
                     with st.spinner("AI is generating an improved version..."):
                         p_refactor = f"[SYSTEM JOB: REFACTOR & IMPROVE]\nTASK: You are an expert code reviewer and technical writer. Analyze the following snippet and rewrite it to improve its clarity, efficiency, and adherence to best practices. Respond ONLY with the raw, improved code/text. Do not add any explanations, conversational filler, or markdown code fences (```).\n\n--- SNIPPET TO IMPROVE ---\n{pasted_text_refactor}"
-                        refactor_eng = st.session_state.get("harvest_engine_set", "gemini-2.5-pro") # Use a powerful model
+                        refactor_eng = st.session_state.get("harvest_engine_set", "gemini-3.8-flash") # Use a powerful model
                         refactor_client = get_llm_client(refactor_eng)
                         response = refactor_client.models.generate_content(model=refactor_eng, contents=p_refactor,config=role_gen_config("harvest", refactor_eng, temp_val if 'temp_val' in locals() else 0.7, top_p_val if 'top_p_val' in locals() else 0.9))
                         #actor)
-                        st.session_state.refactor_proposal = response.text
+                        st.session_state.refactor_proposal = extract_llm_text(response)
    #                     st.rerun()
                 else:
                     st.warning("Please paste some text before generating a proposal.")
@@ -9409,7 +9794,7 @@ if prompt:
         injected_data = st.session_state.temp_web_ctx + "\n" + get_asset_content(active_assets, _asset_dir)
 
         try:
-            c_eng = chat_engine if 'chat_engine' in locals() else st.session_state.get('chat_engine_set', 'gemini-2.5-flash')
+            c_eng = resolve_engine_name(chat_engine if 'chat_engine' in locals() else st.session_state.get('chat_engine_set', DEFAULT_CHAT_ENGINE))
             chat_client = get_llm_client(c_eng)
 
             memory_block = ""
@@ -9543,30 +9928,20 @@ if prompt:
                         f"images={len(current_turn_images)}",
                     ])
                     with st.spinner("Thinking..."):
-                        if is_deepseek_engine(c_eng):
-                            response = chat_client.models.generate_content(
-                                model=c_eng,
-                                contents=chat,
-                                config=role_gen_config(
-                                    "chat",
-                                    c_eng,
-                                    current_temp_val,
-                                    current_top_p_val,
-                                    extra={"system_instruction": sys_instr},
-                                ),
-                            )
-                        else:
-                            chat_config_kwargs = {
-                                "system_instruction": sys_instr,
-                                "temperature": current_temp_val,
-                                "top_p": current_top_p_val,
-                                "tools": [google_search_tool],
-                            }
-                            response = chat_client.models.generate_content(
-                                model=c_eng,
-                                contents=chat,
-                                config=types.GenerateContentConfig(**chat_config_kwargs)
-                            )
+                        chat_extra = {"system_instruction": sys_instr}
+                        if not is_openai_compat_engine(c_eng):
+                            chat_extra["tools"] = [google_search_tool]
+                        response = chat_client.models.generate_content(
+                            model=c_eng,
+                            contents=chat,
+                            config=role_gen_config(
+                                "chat",
+                                c_eng,
+                                current_temp_val,
+                                current_top_p_val,
+                                extra=chat_extra,
+                            ),
+                        )
 
                     st.session_state["harvest_in_progress"] = False
                     st.session_state.ai_response_generated_for_current_turn = True
@@ -9589,10 +9964,9 @@ if prompt:
                     response = None
 
                 if response:
-                    clean_text = response.text
-                    if clean_text is None:
-                        clean_text = ""
-                        print("WARNING: response.text was None, defaulting to empty string.")
+                    clean_text = extract_llm_text(response)
+                    if not clean_text:
+                        print("WARNING: response text was empty, defaulting to empty string.")
                     print(f"DEBUG: Current model response length: {len(clean_text)}")
 
                     scrub_patterns = [
@@ -9658,6 +10032,8 @@ if prompt:
                         "harvest_batch_size_val",
                         "chat_reasoning_effort", "ingest_reasoning_effort",
                         "harvest_reasoning_effort", "shadow_reasoning_effort",
+                        "chat_thinking_level", "ingest_thinking_level",
+                        "harvest_thinking_level", "shadow_thinking_level",
                         "compaction_threshold", "last_harvest_message_index",
                         "review_mode_active", "auto_shadow_active",
                     ]
