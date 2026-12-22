@@ -11,6 +11,8 @@ import markdown
 import portalocker
 import re
 import requests
+from requests.adapters import HTTPAdapter
+import ssl
 import ast
 import shutil
 import database as db
@@ -2244,7 +2246,29 @@ def qwen_api_model(engine_name):
 QWEN_CHAT_BASES = (
     "https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1",
     "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+    "https://us-east-1.maas.qwencloudapi.com/compatible-mode/v1",
 )
+
+class _QwenTLSAdapter(HTTPAdapter):
+    """Tolerate Alibaba/Qwen closing TLS without close_notify after a complete body."""
+
+    def init_poolmanager(self, *args, **kwargs):
+        ctx = ssl.create_default_context()
+        if hasattr(ssl, "OP_IGNORE_UNEXPECTED_EOF"):
+            ctx.options |= ssl.OP_IGNORE_UNEXPECTED_EOF
+        kwargs["ssl_context"] = ctx
+        return super().init_poolmanager(*args, **kwargs)
+
+_QWEN_HTTP_SESSION = None
+
+def qwen_http_session():
+    global _QWEN_HTTP_SESSION
+    if _QWEN_HTTP_SESSION is None:
+        session = requests.Session()
+        adapter = _QwenTLSAdapter()
+        session.mount("https://", adapter)
+        _QWEN_HTTP_SESSION = session
+    return _QWEN_HTTP_SESSION
 
 def qwen_chat_bases():
     override = os.environ.get("DASHSCOPE_BASE_URL", "").strip()
@@ -2721,42 +2745,7 @@ def _qwen_message_text(message):
         print("WARNING: Qwen returned empty content; using reasoning_content as last resort.")
     return fallback
 
-def _read_qwen_stream(response):
-    content_parts = []
-    reasoning_parts = []
-    for raw_line in response.iter_lines(decode_unicode=True):
-        if not raw_line:
-            continue
-        line = raw_line.strip()
-        if not line.startswith("data:"):
-            continue
-        data = line[5:].strip()
-        if not data or data == "[DONE]":
-            if data == "[DONE]":
-                break
-            continue
-        try:
-            chunk = json.loads(data)
-        except json.JSONDecodeError:
-            continue
-        choices = chunk.get("choices") or []
-        if not choices:
-            continue
-        choice = choices[0] if isinstance(choices[0], dict) else {}
-        delta = choice.get("delta") or {}
-        message = choice.get("message") or {}
-        piece = delta.get("content") or message.get("content") or ""
-        if piece:
-            content_parts.append(piece)
-        reasoning_piece = (
-            delta.get("reasoning_content")
-            or delta.get("reasoning")
-            or message.get("reasoning_content")
-            or message.get("reasoning")
-            or ""
-        )
-        if reasoning_piece:
-            reasoning_parts.append(reasoning_piece)
+def _qwen_stream_text(content_parts, reasoning_parts):
     text = "".join(content_parts).strip()
     if text:
         return text
@@ -2764,6 +2753,53 @@ def _read_qwen_stream(response):
     if fallback:
         print("WARNING: Qwen returned empty content; using reasoning_content as last resort.")
     return fallback
+
+def _read_qwen_stream(response):
+    content_parts = []
+    reasoning_parts = []
+    saw_done = False
+    try:
+        for raw_line in response.iter_lines(decode_unicode=True):
+            if not raw_line:
+                continue
+            line = raw_line.strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if not data:
+                continue
+            if data == "[DONE]":
+                saw_done = True
+                break
+            try:
+                chunk = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            choice = choices[0] if isinstance(choices[0], dict) else {}
+            delta = choice.get("delta") or {}
+            message = choice.get("message") or {}
+            piece = delta.get("content") or message.get("content") or ""
+            if piece:
+                content_parts.append(piece)
+            reasoning_piece = (
+                delta.get("reasoning_content")
+                or delta.get("reasoning")
+                or message.get("reasoning_content")
+                or message.get("reasoning")
+                or ""
+            )
+            if reasoning_piece:
+                reasoning_parts.append(reasoning_piece)
+    except Exception as exc:
+        text = _qwen_stream_text(content_parts, reasoning_parts)
+        if text and (saw_done or is_transient_qwen_network_error(exc)):
+            print(f"WARNING: Qwen stream closed uncleanly after content arrived: {exc}")
+            return text
+        raise
+    return _qwen_stream_text(content_parts, reasoning_parts)
 
 class QwenModels:
     def __init__(self, api_key):
@@ -2803,14 +2839,14 @@ class QwenModels:
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.api_key}",
-            "Connection": "close",
         }
         last_error = None
         urls = qwen_chat_urls()
+        session = qwen_http_session()
         for url_index, url in enumerate(urls):
             for attempt in range(3):
                 try:
-                    response = requests.post(
+                    response = session.post(
                         url,
                         headers=headers,
                         json=payload,
@@ -2827,7 +2863,14 @@ class QwenModels:
                         raise err
                     content_type = (response.headers.get("Content-Type") or "").lower()
                     if "application/json" in content_type and "event-stream" not in content_type:
-                        data = response.json()
+                        try:
+                            raw = response.content
+                        except Exception as exc:
+                            raw = getattr(response, "_content", None) or b""
+                            if not raw:
+                                raise
+                            print(f"WARNING: Qwen JSON body closed uncleanly after content arrived: {exc}")
+                        data = json.loads(raw.decode("utf-8"))
                         try:
                             text = _qwen_message_text(data["choices"][0]["message"])
                         except (KeyError, IndexError, TypeError):
@@ -2839,6 +2882,7 @@ class QwenModels:
                     return _SimpleLLMResponse(text)
                 except Exception as exc:
                     last_error = exc
+                    print(f"ERROR: Qwen request attempt failed ({url}): {exc}")
                     retryable_host_miss = (
                         isinstance(exc, RuntimeError)
                         and str(exc).startswith(("Qwen API error 401", "Qwen API error 403", "Qwen API error 404"))
