@@ -2300,6 +2300,73 @@ def session_thinking_level(role, engine_name):
         engine_name,
     )
 
+# Gemma 4 31B is capped at 16,000 input tokens per minute on the Gemini API.
+GEMMA_INPUT_TOKEN_BUDGET = 15000
+
+def estimate_text_tokens(text):
+    return (len(str(text or "")) + 3) // 4
+
+def clip_text_head_tail(text, max_chars, marker="\n...[truncated for Gemma 16k limit]...\n"):
+    s = str(text or "")
+    if max_chars <= 0:
+        return ""
+    if len(s) <= max_chars:
+        return s
+    keep = max_chars - len(marker)
+    if keep < 40:
+        return s[:max_chars]
+    head = int(keep * 0.6)
+    tail = keep - head
+    return s[:head] + marker + s[-tail:]
+
+def chat_contents_token_estimate(chat):
+    total = 0
+    for turn in chat or []:
+        parts = turn.get("parts") if isinstance(turn, dict) else None
+        if isinstance(turn, str):
+            total += estimate_text_tokens(turn)
+            continue
+        if not parts:
+            raw = turn.get("content") if isinstance(turn, dict) else None
+            if isinstance(raw, str):
+                total += estimate_text_tokens(raw)
+            continue
+        for part in parts:
+            if isinstance(part, str):
+                total += estimate_text_tokens(part)
+            elif isinstance(part, dict) and part.get("text"):
+                total += estimate_text_tokens(part.get("text"))
+            else:
+                part_text = getattr(part, "text", None)
+                if part_text:
+                    total += estimate_text_tokens(part_text)
+    return total
+
+def fit_gemma_chat_context(sys_instr, chat, budget=GEMMA_INPUT_TOKEN_BUDGET):
+    """Keep Gemma chat under the 16k input-token/minute cap."""
+    fitted_chat = list(chat or [])
+    fitted_sys = str(sys_instr or "")
+    while len(fitted_chat) > 1 and (
+        estimate_text_tokens(fitted_sys) + chat_contents_token_estimate(fitted_chat) > budget
+    ):
+        fitted_chat.pop(0)
+    used = chat_contents_token_estimate(fitted_chat)
+    remain_tokens = max(500, budget - used)
+    if estimate_text_tokens(fitted_sys) > remain_tokens:
+        fitted_sys = clip_text_head_tail(fitted_sys, remain_tokens * 4)
+    return fitted_sys, fitted_chat
+
+def format_chat_send_error(err_msg, engine_name=""):
+    text = str(err_msg or "")
+    if "429" in text or "RESOURCE_EXHAUSTED" in text or "ResourceExhausted" in text:
+        if is_gemma_engine(engine_name):
+            return (
+                "Gemma 4 hit the 16,000 input-token/minute limit. "
+                "Wait a minute and send again, or switch Chat Engine."
+            )
+        return "AI rate limit reached. Please try again in a moment."
+    return text
+
 def is_image_filename(name):
     return os.path.splitext(str(name or "").lower())[1] in IMAGE_EXTENSIONS
 
@@ -8742,6 +8809,8 @@ with st.sidebar:
                 st.warning("Qwen is selected, but no Qwen API key is set.")
         if any(thinking_levels_for(eng) or gemini_deprecates_sampling(eng) for eng in selected_engines):
             st.caption("ℹ️ Gemini 3 and Gemma ignore Temperature and top_p. Use the thinking level for that role instead.")
+        if any(is_gemma_engine(eng) for eng in selected_engines):
+            st.caption("ℹ️ Gemma 4 is limited to about 16,000 input tokens per minute. GateWai trims chat context to fit that cap.")
 
         # --- DOMAIN LENS (With Auto-Tune) ---
         domain_files = [f.replace(".txt", "") for f in os.listdir(DOMAINS_DIR) if f.endswith(".txt")]
@@ -9921,6 +9990,10 @@ if prompt:
 
                 current_temp_val = st.session_state.get('temp_val', 0.7)
                 current_top_p_val = st.session_state.get('top_p_val', 0.9)
+                chat_sys_instr = sys_instr
+                chat_contents = chat
+                if is_gemma_engine(c_eng):
+                    chat_sys_instr, chat_contents = fit_gemma_chat_context(sys_instr, chat)
                 try:
                     set_shadow_debug_logs([
                         "🚦 Calling chat model…",
@@ -9928,12 +10001,12 @@ if prompt:
                         f"images={len(current_turn_images)}",
                     ])
                     with st.spinner("Thinking..."):
-                        chat_extra = {"system_instruction": sys_instr}
+                        chat_extra = {"system_instruction": chat_sys_instr}
                         if not is_openai_compat_engine(c_eng):
                             chat_extra["tools"] = [google_search_tool]
                         response = chat_client.models.generate_content(
                             model=c_eng,
-                            contents=chat,
+                            contents=chat_contents,
                             config=role_gen_config(
                                 "chat",
                                 c_eng,
@@ -9955,13 +10028,14 @@ if prompt:
                     ])
                     print(f"ERROR: {error_detail}")
                     st.session_state["harvest_in_progress"] = False
-                    st.session_state.chat_send_error = err_msg
+                    st.session_state.chat_send_error = format_chat_send_error(err_msg, c_eng)
                     # Leave the user bubble + pending for Resume, but stop the
                     # stuck "Sending…" strip after a failed call.
                     st.session_state.pop("held_chat_prompt", None)
                     st.session_state.prompt_submit_in_flight = False
                     st.session_state.pop("_chat_submit_this_run", None)
                     response = None
+                    should_rerun = True
 
                 if response:
                     clean_text = extract_llm_text(response)
