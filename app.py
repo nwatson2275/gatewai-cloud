@@ -2406,15 +2406,59 @@ def fit_gemma_chat_context(sys_instr, chat, budget=GEMMA_INPUT_TOKEN_BUDGET):
         fitted_sys = clip_text_head_tail(fitted_sys, remain_tokens * 4)
     return fitted_sys, fitted_chat
 
+def is_http_429_error(err_msg):
+    text = str(err_msg or "")
+    if re.search(r"(?:API error|status(?:_code)?|HTTP)\s*[:=]?\s*429\b", text, re.I):
+        return True
+    if re.search(r"\b429\b", text) and "_ssl.c:" not in text:
+        return True
+    markers = (
+        "RESOURCE_EXHAUSTED",
+        "ResourceExhausted",
+        "Throttling",
+        "limit_requests",
+        "insufficient_quota",
+        "AllocationQuota",
+        "RateQuota",
+        "BurstRate",
+        "rate_limit_exceeded",
+    )
+    return any(marker.lower() in text.lower() for marker in markers)
+
+def format_qwen_quota_error(err_msg):
+    text = str(err_msg or "")
+    lower = text.lower()
+    if "prepaidbilloverdue" in lower or "postpaidbilloverdue" in lower or "bill is overdue" in lower:
+        return "Qwen returned HTTP 429 because the account bill is overdue. This is billing, not an RPM or TPM rate limit."
+    if "commoditynotpurchased" in lower or "has not purchased" in lower:
+        return "Qwen returned HTTP 429 because the workspace is not subscribed."
+    if (
+        "allocationquota" in lower
+        or "insufficient_quota" in lower
+        or "allocated quota exceeded" in lower
+        or "exceeded your current quota" in lower
+    ):
+        return "Qwen hit the tokens-per-minute limit (TPM / AllocationQuota). Wait a minute and send again."
+    if (
+        "ratequota" in lower
+        or "limit_requests" in lower
+        or "requests rate limit" in lower
+        or "exceeded your request limit" in lower
+    ):
+        return "Qwen hit the requests-per-minute limit (RPM / RateQuota). Wait a minute and send again."
+    if "burstrate" in lower or "limit_burst_rate" in lower or "increased too quickly" in lower:
+        return "Qwen hit the burst-rate limit. Wait a moment and send again."
+    if "rate_limit_exceeded" in lower or "running requests" in lower or "too many concurrent" in lower:
+        return "Qwen hit the concurrent-request limit. Wait a moment and send again."
+    if "serviceoverloaded" in lower or "resourceexhausted" in lower or "too many requests" in lower:
+        return "Qwen is overloaded or out of serving capacity (HTTP 429). Wait and send again."
+    snippet = re.sub(r"\s+", " ", text).strip()
+    if len(snippet) > 280:
+        snippet = snippet[:277] + "..."
+    return f"Qwen returned HTTP 429. {snippet}"
+
 def format_chat_send_error(err_msg, engine_name=""):
     text = str(err_msg or "")
-    if "429" in text or "RESOURCE_EXHAUSTED" in text or "ResourceExhausted" in text:
-        if is_gemma_engine(engine_name):
-            return (
-                "Gemma 4 hit the 16,000 input-token/minute limit. "
-                "Wait a minute and send again, or switch Chat Engine."
-            )
-        return "AI rate limit reached. Please try again in a moment."
     if is_transient_qwen_network_error(text) and (
         is_qwen_engine(engine_name) or "dashscope" in text or "qwencloudapi" in text
     ):
@@ -2422,6 +2466,15 @@ def format_chat_send_error(err_msg, engine_name=""):
             "Qwen dropped the secure connection before a reply arrived. "
             "Send again in a moment."
         )
+    if is_http_429_error(text):
+        if is_gemma_engine(engine_name):
+            return (
+                "Gemma 4 hit the 16,000 input-token/minute limit. "
+                "Wait a minute and send again, or switch Chat Engine."
+            )
+        if is_qwen_engine(engine_name) or "qwen api error" in text.lower() or "dashscope" in text.lower() or "qwencloud" in text.lower():
+            return format_qwen_quota_error(text)
+        return "AI rate limit reached. Please try again in a moment."
     return text
 
 def is_image_filename(name):
@@ -10300,9 +10353,12 @@ if prompt:
 
     except Exception as e:
         err_msg = str(e)
-        if "429" in err_msg or "ResourceExhausted" in err_msg:
+        if is_http_429_error(err_msg):
             set_shadow_debug_logs(["🚦 429 Quota Hit - Skipping Shadow."])
-            st.session_state.chat_send_error = "AI rate limit reached. Please try again in a moment."
+            st.session_state.chat_send_error = format_chat_send_error(
+                err_msg,
+                st.session_state.get("chat_engine_set", ""),
+            )
         else:
             error_detail = f"Error during input processing: {err_msg}"
             set_shadow_debug_logs([f"💀 CRASH: {err_msg}"])
